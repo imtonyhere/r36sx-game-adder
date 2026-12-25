@@ -79,4 +79,4 @@ The tool refuses patch files; please add only games you are allowed to use.
 
 ## Licence
 
-[Apache License 2.0](LICENSE). Copyright 2026 imtonyhere.
+Public domain, via [The Unlicense](LICENSE). Anyone can use, copy, change, share or sell it, for any purpose, with no need to ask or give credit.
