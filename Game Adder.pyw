@@ -32,8 +32,8 @@ def human(n):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title('Game Adder - R36SX')
-        self.geometry('1080x620')
+        self.title('Game Adder - R36SX  (games and media)')
+        self.geometry('1180x680')
         self.minsize(820, 480)
         self.configure(bg=BG)
         self.work = tempfile.mkdtemp(prefix='gameadder_')
@@ -72,6 +72,14 @@ class App(tk.Tk):
         s.configure('Small.TButton', padding=(8, 6))
         s.configure('TCheckbutton', background=BG, foreground=TEXT)
         s.map('TCheckbutton', background=[('active', BG)])
+        s.configure('Panel.TCheckbutton', background=PANEL, foreground=TEXT)
+        s.map('Panel.TCheckbutton', background=[('active', PANEL)])
+        s.configure('TNotebook', background=BG, borderwidth=0)
+        s.configure('TNotebook.Tab', background=PANEL, foreground=MUTED, padding=(14, 6), font=('Segoe UI Semibold', 10))
+        s.map('TNotebook.Tab', background=[('selected', BG)], foreground=[('selected', ACCENT)])
+        s.configure('TEntry', fieldbackground=BG, foreground=TEXT, insertcolor=TEXT)
+        s.configure('TSpinbox', fieldbackground=BG, foreground=TEXT, arrowcolor=TEXT, insertcolor=TEXT)
+        s.configure('Horizontal.TProgressbar', background=ACCENT, troughcolor=PANEL)
         s.configure('Thumb.TButton', padding=2)
         s.configure('Go.TButton', background=ACCENT, foreground='#0a0c14', font=('Segoe UI Semibold', 11),
                     padding=(18, 8))
@@ -88,7 +96,21 @@ class App(tk.Tk):
 
     # ---- layout ----
     def _build(self):
-        top = ttk.Frame(self, padding=(16, 12, 16, 6))
+        book = ttk.Notebook(self)
+        book.pack(fill='both', expand=True)
+        page = ttk.Frame(book)
+        book.add(page, text='  Games  ')
+        self.media = None
+        try:
+            import media_tab  # noqa: PLC0415 - the Games tab still works if the Media tab cannot load
+            self.media = media_tab.MediaTab(book, self)
+            book.add(self.media, text='  Media  ')
+        except Exception as e:  # noqa: BLE001
+            err = ttk.Frame(book, padding=20)
+            ttk.Label(err, text=f'The Media tab could not start: {e}', style='Muted.TLabel').pack(anchor='w')
+            book.add(err, text='  Media  ')
+        self.book = book
+        top = ttk.Frame(page, padding=(16, 12, 16, 6))
         top.pack(fill='x')
         ttk.Label(top, text='Game Adder', style='Title.TLabel').pack(side='left')
         self.card_label = ttk.Label(top, text='', style='Muted.TLabel')
@@ -96,7 +118,7 @@ class App(tk.Tk):
         self._btn(ttk.Button(top, text='Choose card folder...', command=self.choose_card)).pack(side='right')
         self._btn(ttk.Button(top, text='Find card', command=self.find_card)).pack(side='right', padx=6)
 
-        bar = ttk.Frame(self, padding=(16, 4))
+        bar = ttk.Frame(page, padding=(16, 4))
         bar.pack(fill='x')
         self._btn(ttk.Button(bar, text='+ Add game files...', command=self.pick_files)).pack(side='left')
         self._btn(ttk.Button(bar, text='+ Add a folder...', command=self.pick_folder)).pack(side='left', padx=6)
@@ -106,7 +128,7 @@ class App(tk.Tk):
         ttk.Checkbutton(bar, text='Find covers online', variable=self.online,
                         command=self.online_changed).pack(side='left', padx=(14, 0))
 
-        mid = ttk.Frame(self, padding=(16, 6))
+        mid = ttk.Frame(page, padding=(16, 6))
         mid.pack(fill='both', expand=True)
         cols = ('console', 'cover', 'what')
         self.tree = ttk.Treeview(mid, columns=cols, selectmode='browse')
@@ -148,7 +170,7 @@ class App(tk.Tk):
         self.tile_btn.pack(side='left', padx=(6, 0))
         self.tree.pack(side='left', fill='both', expand=True)  # after the panel: the panel keeps its width
 
-        bottom = ttk.Frame(self, padding=(16, 8, 16, 14))
+        bottom = ttk.Frame(page, padding=(16, 8, 16, 14))
         bottom.pack(fill='x')
         self.summary = ttk.Label(bottom, text='', style='Muted.TLabel')
         self.summary.pack(side='left')
@@ -366,7 +388,8 @@ class App(tk.Tk):
         if ready:
             text += f'   ·   needs about {human(core.bytes_needed(ready))}'
         self.summary.config(text=text if self.games else 'Add games with the buttons above.')
-        self.go.config(state='normal' if ready and self.card and not self.busy and not searching else 'disabled')
+        self.go.config(state='normal' if ready and self.card and not self.busy and not searching
+                           and not (getattr(self, 'media', None) and self.media.busy) else 'disabled')
         self.show_selected()
 
     def show_selected(self):
@@ -420,7 +443,7 @@ class App(tk.Tk):
 
     # ---- adding ----
     def add_to_card(self):
-        if self.busy:
+        if self.busy or (self.media and self.media.busy):
             return
         self.recheck()
         self.refresh()
@@ -496,7 +519,19 @@ class App(tk.Tk):
             f.write(f'--- {stamp:%H:%M:%S}  card {self.card}\n')
             f.writelines(line + '\n' for line in lines)
 
+    def media_busy_changed(self, busy):
+        """While the Media tab adds, the Games tab waits (one job on the cards at a time)."""
+        for b in self.buttons:
+            b.config(state='disabled' if busy or self.busy else 'normal')
+        self.go.config(state='disabled' if busy else 'normal')
+        if not busy:
+            self.refresh()
+
     def quit_app(self):
+        if self.media and self.media.busy:
+            messagebox.showinfo('Still adding', 'Media is being converted and copied. Press Stop, or close the '
+                                'window when it says Done.')
+            return
         if self.busy:
             messagebox.showinfo('Still adding', 'Games are being copied. Close the window when it says Done.')
             return
