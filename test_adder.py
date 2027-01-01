@@ -107,6 +107,116 @@ def review_checks(tmp, card, work):
     ok(b'-- saveid: XS' in hdr and b'keyboard' not in hdr and b'-- script: lua' in hdr, 'header with blank line')
 
 
+def cover_checks():
+    """Online covers, with a pretend internet (no real network is used here)."""
+    import io
+    import cover_search as cs
+
+    def png(w, h):
+        b = io.BytesIO()
+        Image.new('RGB', (w, h), (10, 120, 200)).save(b, 'PNG')
+        return b.getvalue()
+    ok(cs.load_image(png(200, 200)) is not None, 'a picture loads')
+    ok(cs.load_image(png(40, 40)) is None, 'a tiny picture is refused')
+    ok(cs.load_image(b'<html>not a picture</html>') is None, 'a web page is refused')
+    for bad in ('file:///C:/Windows/win.ini', 'ftp://x/y.png', 'C:/secret.png'):
+        try:
+            cs._get(bad)
+            ok(False, 'must refuse ' + bad)
+        except ValueError:
+            ok(True, 'only web addresses')
+    ok(cs.query_for('Tobu Tobu Girl', 'gb') == 'Tobu Tobu Girl Game Boy box art', 'query')
+    ok(cs.query_for('Celeste', 'pico8') == 'Celeste PICO-8 cover', 'homebrew query')
+
+    pages = []
+    def fake_page(q, first):  # 23 results, one repeated, then nothing
+        pages.append(first)
+        if first == 0:
+            return [(f'http://img/{i}.png', f'http://t/{i}.png') for i in range(20)]
+        if first == 35:
+            return [('http://img/3.png', 'x'), ('http://img/20.png', 'a'), ('http://img/21.png', 'b'),
+                    ('http://img/22.png', 'c')]
+        return []
+    sg = cs.Suggestions('X', 'gb', page=fake_page)
+    a, b, c = sg.next_ten(), sg.next_ten(), sg.next_ten()
+    ok(len(a) == 10 and len(b) == 10 and len(c) == 3, f'ten, ten, then the last {len(c)}')
+    ok(len({f for f, _ in a + b + c}) == 23, 'no picture twice')
+    ok(sg.next_ten()[0][0] == 'http://img/0.png', 'past the end: back to the first ten')
+    ok(pages == [0, 35, 70], 'asks for more only when needed')
+
+    names = cs.libretro_names('Tobu Tobu Girl.gb', 'Tobu Tobu Girl')
+    ok(names[0] == 'Tobu Tobu Girl' and 'Tobu Tobu Girl (World)' in names, 'libretro names')
+    ok(cs.libretro_names('A: B?.gb', 'A: B?')[0] == 'A_ B_', 'libretro name characters')
+    asked = []
+    def fetch_only(url):
+        asked.append(url)
+        return Image.new('RGBA', (200, 180)) if 'Game_Boy_Color' in url and 'World' in url else None
+    im = cs.libretro_cover('Dangan.gbc', 'Dangan', 'gb', fetch_only)
+    ok(im is not None and all('Game_Boy_Color' in u for u in asked), '.gbc looks in the Color set')
+    ok(cs.libretro_cover('x.p8.png', 'x', 'pico8', fetch_only) is None, 'no libretro set for PICO-8')
+
+    shapes = {'http://img/0.png': (800, 200), 'http://img/1.png': (300, 300)}
+    def fetch_web(url):
+        if 'libretro' in url or 'raw.githubusercontent' in url:
+            return None
+        size = shapes.get(url)
+        return Image.new('RGBA', size) if size else None
+    sg = cs.Suggestions('X', 'gb', page=fake_page)
+    im, src = cs.auto_cover('X.gb', 'X', 'gb', sg, fetch_web)
+    ok(im is not None and im.size == (300, 300) and src == 'image search', 'skips a banner, takes the box shape')
+    ok(sg.next_ten()[0][0] == 'http://img/0.png', 'Change cover starts from the first ten')
+    none, src = cs.auto_cover('X.gb', 'X', 'gb', cs.Suggestions('X', 'gb', page=lambda q, f: []), fetch_web)
+    ok(none is None and src == '', 'nothing found')
+    def offline(q, f):
+        raise OSError('no internet')
+    try:
+        cs.auto_cover('X.gb', 'X', 'gb', cs.Suggestions('X', 'gb', page=offline), lambda u: None)
+        ok(False, 'offline must raise for the window to catch')
+    except OSError:
+        ok(True, 'offline reaches the window as an error')
+
+    # review of 1 Jan
+    for bad in ('http://localhost/x.png', 'http://127.0.0.1/x.png', 'http://192.168.1.1/x.png',
+                'http://10.0.0.5/x.png', 'http://[::1]/x.png', 'http://router.local/x.png'):
+        try:
+            cs.check_url(bad)
+            ok(False, 'must refuse ' + bad)
+        except ValueError:
+            ok(True, 'home-network addresses refused')
+    cs.check_url('https://th.bing.com/th?id=1')
+    ok(cs.fast_preview('https://ts1.mm.bing.net/th?id=AB&pid=15.1') == 'https://th.bing.com/th?id=AB&pid=15.1',
+       'previews from the quick server')
+    page = (' m="{&quot;murl&quot;:&quot;https://a/1.png&quot;,&quot;turl&quot;:&quot;https://ts2.mm.bing.net/th?id=1&quot;}"'
+            ' m="[1,2]" m="{&quot;murl&quot;:5}" m="not json"'
+            ' m="{&quot;murl&quot;:&quot;file:///C:/x&quot;}" m="{&quot;murl&quot;:&quot;https://a/2.png&quot;,&quot;turl&quot;:7}"')
+    ok(cs.parse_bing(page) == [('https://a/1.png', 'https://th.bing.com/th?id=1'),
+                               ('https://a/2.png', 'https://a/2.png')], 'odd results skipped, good ones kept')
+    eps = b'%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 200 200\nshowpage\n'
+    ok(cs.load_image(eps) is None, 'only plain picture formats are opened')
+    big = cs.load_image(png(1200, 900))
+    ok(big is not None and max(big.size) == cs.KEEP_SIDE, 'big pictures kept at a smaller size')
+    answers = [[], [('http://img/a.png', 's')]]
+    sg = cs.Suggestions('X', 'gb', page=lambda q, f: answers.pop(0) if answers else [])
+    ok(sg.next_ten() == [] and not sg.ended, 'an empty first answer is not remembered')
+    ok(sg.next_ten() == [('http://img/a.png', 's')], 'the next try asks again')
+    def down(url):
+        raise cs.Offline('no internet')
+    try:
+        cs.auto_cover('X.gb', 'X', 'gb', cs.Suggestions('X', 'gb', page=fake_page), down)
+        ok(False, 'offline must raise')
+    except cs.Offline:
+        ok(True, 'no internet stops at the first try')
+    asked.clear()
+    cs.libretro_cover('Y.gb', 'Y', 'gb', fetch_only, keep_going=lambda: False)
+    ok(asked == [], 'unticked: nothing more is asked')
+    stop = iter([True, True, False])
+    im, src = cs.auto_cover('Z.gb', 'Z', 'gb', cs.Suggestions('Z', 'gb', page=fake_page), fetch_web,
+                            keep_going=lambda: next(stop, False))
+    ok(im is None, 'a search that is stopped gives no cover')
+    im, src = cs.auto_cover('Z.gb', 'Z', 'gb', cs.Suggestions('Z', 'gb', page=fake_page), fetch_web, seconds=0)
+    ok(im is None, 'a search out of time gives no cover')
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix='adder_test_')
     try:
@@ -225,6 +335,7 @@ def main():
         else:
             print('  (no Fennel cart or translator given: conversion not checked; see the README)')
         review_checks(tmp, card, work)
+        cover_checks()
         print(f'game adder: {checks} checks passed')
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -1,9 +1,13 @@
-"""Game Adder for the R36SX card: pick games, check the list, press Add to card. Works offline."""
+"""Game Adder for the R36SX card: pick games, check the list, press Add to card.
+Works offline; with "Find covers online" ticked it also looks for covers on the internet."""
 import datetime
 import os
+import queue
 import shutil
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -11,6 +15,7 @@ from PIL import ImageTk
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adder_core as core  # noqa: E402
+import cover_search as cs  # noqa: E402
 
 BG, PANEL, TEXT, MUTED, ACCENT, WARN, BAD = '#0d1220', '#162033', '#f0f3f7', '#b2bac6', '#96d2ff', '#fbbf24', '#ff6b6b'
 LOGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
@@ -37,10 +42,16 @@ class App(tk.Tk):
         self.preview = None
         self.busy = False
         self.buttons = []
+        self.online = tk.BooleanVar(value=True)
+        self.online_on = threading.Event()  # what the search thread reads (Tk is main-thread only)
+        self.online_on.set()
+        self.jobs, self.results = queue.Queue(), queue.Queue()
+        threading.Thread(target=self._search_worker, daemon=True).start()
         self._style()
         self._build()
         self.find_card()
         self.protocol('WM_DELETE_WINDOW', self.quit_app)
+        self.after(150, self._poll)
 
     # ---- look ----
     def _style(self):
@@ -59,6 +70,9 @@ class App(tk.Tk):
         s.map('TButton', background=[('active', '#22304a'), ('disabled', BG)],
               foreground=[('disabled', '#5a6476')])
         s.configure('Small.TButton', padding=(8, 6))
+        s.configure('TCheckbutton', background=BG, foreground=TEXT)
+        s.map('TCheckbutton', background=[('active', BG)])
+        s.configure('Thumb.TButton', padding=2)
         s.configure('Go.TButton', background=ACCENT, foreground='#0a0c14', font=('Segoe UI Semibold', 11),
                     padding=(18, 8))
         s.map('Go.TButton', background=[('active', '#b9e2ff'), ('disabled', '#2a3448')],
@@ -89,6 +103,8 @@ class App(tk.Tk):
         self._btn(ttk.Button(bar, text='Remove from list', command=self.remove_selected)).pack(side='left', padx=6)
         ttk.Label(bar, text='Games are only copied when you press "Add to card".',
                   style='Muted.TLabel').pack(side='right')
+        ttk.Checkbutton(bar, text='Find covers online', variable=self.online,
+                        command=self.online_changed).pack(side='left', padx=(14, 0))
 
         mid = ttk.Frame(self, padding=(16, 6))
         mid.pack(fill='both', expand=True)
@@ -121,9 +137,12 @@ class App(tk.Tk):
         self.console_box = ttk.Combobox(side, state='disabled', values=sorted(CONSOLE_NAMES))
         self.console_box.pack(fill='x')
         self.console_box.bind('<<ComboboxSelected>>', lambda e: self.change_console())
+        self.change_btn = ttk.Button(side, text='Change cover...', command=self.change_cover,
+                                     state='disabled')
+        self.change_btn.pack(fill='x', pady=(10, 0))
         row = ttk.Frame(side, style='Panel.TFrame')
-        row.pack(fill='x', pady=(10, 0))
-        self.cover_btn = ttk.Button(row, text='Pick cover...', command=self.pick_cover, state='disabled', style='Small.TButton')
+        row.pack(fill='x', pady=(6, 0))
+        self.cover_btn = ttk.Button(row, text='From PC...', command=self.pick_cover, state='disabled', style='Small.TButton')
         self.cover_btn.pack(side='left')
         self.tile_btn = ttk.Button(row, text='Name tile', command=self.use_tile, state='disabled', style='Small.TButton')
         self.tile_btn.pack(side='left', padx=(6, 0))
@@ -163,6 +182,7 @@ class App(tk.Tk):
                 g.problem = ''
         if self.card:
             core.check_against_card(self.card, self.games)
+        self.queue_auto(self.games)  # a game that stopped being a duplicate can now get a cover
 
     def find_card(self):
         cards = core.find_cards()
@@ -190,6 +210,7 @@ class App(tk.Tk):
             self.config(cursor='')
         self.games += new
         self.recheck()
+        self.queue_auto(new)
         self.refresh()
 
     def pick_files(self):
@@ -203,6 +224,100 @@ class App(tk.Tk):
     def selected(self):
         sel = self.tree.selection()
         return self.games[int(sel[0])] if sel else None
+
+    # ---- covers from the internet ----
+    # cover_from: ''         nothing chosen yet (may be searched)
+    #             'searching' a search is running or waiting
+    #             'online'    found by the automatic search
+    #             'none'      searched, nothing found          'failed' the search could not reach the internet
+    #             'picked'    chosen in Change cover            'pc'     a picture from the PC
+    #             'tile'      the person chose the name tile   (the last three are never replaced)
+    RESEARCH = ('online', 'none', 'failed', 'searching')
+
+    def queue_auto(self, games):
+        """Look online for a cover for every listed game that has none and no choice of its own."""
+        if not self.online.get():
+            return
+        for g in games:
+            if not g.problem and not g.cover and g.cover_from == '':
+                g.cover_from = 'searching'
+                g.search_seq = getattr(g, 'search_seq', 0) + 1
+                self.jobs.put((g, g.search_seq, g.name, g.title, g.console))
+
+    def _search_worker(self):
+        """One game at a time, away from the window so it never freezes. Reads only what was handed
+        to it when the job was made, and the online_on flag."""
+        while True:
+            g, seq, name, title, console = self.jobs.get()
+            if not self.online_on.is_set():
+                continue
+            path, source, sugg, state = None, '', None, 'none'
+            try:
+                sugg = cs.Suggestions(title, console)
+                im, source = cs.auto_cover(name, title, console, sugg, keep_going=self.online_on.is_set)
+                if im is not None:
+                    path = os.path.join(tempfile.mkdtemp(prefix='web', dir=self.work), 'cover.png')
+                    im.save(path)
+                    state = 'online'
+            except cs.Offline:
+                path, state = None, 'failed'
+            except Exception:
+                path, state = None, 'failed'
+            if not sugg or not sugg.items:
+                sugg = None  # an empty or failed answer is not kept: Change cover asks again
+            self.results.put((g, seq, path, source, sugg, state))
+
+    def _poll(self):
+        changed = False
+        while True:
+            try:
+                g, seq, path, source, sugg, state = self.results.get_nowait()
+            except queue.Empty:
+                break
+            if g not in self.games or g.cover_from != 'searching' or getattr(g, 'search_seq', 0) != seq:
+                continue  # removed, chosen by hand, or searched again since (new console)
+            if getattr(g, 'suggestions', None) is None:
+                g.suggestions = sugg
+            if path:
+                g.cover, g.cover_from, g.note = path, 'online', source
+            else:
+                g.cover_from = state
+            changed = True
+        if changed:
+            sel = self.selected()
+            self.refresh(keep=self.games.index(sel) if sel in self.games else None)
+        self.after(150, self._poll)
+
+    def online_changed(self):
+        if self.online.get():
+            self.online_on.set()
+            for g in self.games:
+                if g.cover_from in ('failed',):
+                    g.cover_from = ''  # try again now
+            self.queue_auto(self.games)
+        else:  # stop: empty the waiting list; games still searching keep the name tile
+            self.online_on.clear()
+            while True:
+                try:
+                    self.jobs.get_nowait()
+                except queue.Empty:
+                    break
+            for g in self.games:
+                if g.cover_from == 'searching':
+                    g.cover_from = ''
+        self.refresh()
+
+    def change_cover(self):
+        g = self.selected()
+        if g and not g.problem:
+            CoverPicker(self, g)
+
+    def set_cover(self, g, path, source):
+        """A cover chosen in the Change cover window (or '' for the name tile)."""
+        if g not in self.games:
+            return
+        g.cover, g.cover_from, g.note = path, source, ''
+        self.refresh(keep=self.games.index(g))
 
     def remove_selected(self):
         g = self.selected()
@@ -230,7 +345,10 @@ class App(tk.Tk):
         self.tree.delete(*self.tree.get_children())
         for i, g in enumerate(self.games):
             console = core.CONSOLES[g.console][0] if g.console else '?'
-            cover = 'your picture' if g.cover else 'name tile'
+            cover = {'searching': 'searching...', 'online': 'found online', 'picked': 'chosen online',
+                     'none': 'name tile (none found)', 'failed': 'name tile (search failed)',
+                     'pc': 'your picture', 'tile': 'name tile'}.get(g.cover_from,
+                                                                   'your picture' if g.cover else 'name tile')
             tag = 'bad' if g.problem else 'ask' if g.choices else ''
             label = g.name + (f'  (from {g.origin})' if g.origin else '')
             self.tree.insert('', 'end', iid=str(i), text=label,
@@ -240,12 +358,15 @@ class App(tk.Tk):
         ready = [g for g in self.games if not g.problem]
         skipped = len(self.games) - len(ready)
         text = f'{len(ready)} ready to add'
+        searching = sum(1 for g in ready if g.cover_from == 'searching')
+        if searching:
+            text += f'   ·   finding covers: {searching} left'
         if skipped:
             text += f', {skipped} skipped (see the red lines)'
         if ready:
             text += f'   ·   needs about {human(core.bytes_needed(ready))}'
         self.summary.config(text=text if self.games else 'Add games with the buttons above.')
-        self.go.config(state='normal' if ready and self.card and not self.busy else 'disabled')
+        self.go.config(state='normal' if ready and self.card and not self.busy and not searching else 'disabled')
         self.show_selected()
 
     def show_selected(self):
@@ -253,6 +374,7 @@ class App(tk.Tk):
         on = g is not None and not g.problem and not self.busy
         for w in (self.cover_btn, self.tile_btn):
             w.config(state='normal' if on else 'disabled')
+        self.change_btn.config(state='normal' if on and self.online.get() else 'disabled')
         movable = g is not None and (not g.problem or g.problem in core.DUPLICATE) and not self.busy
         self.console_box.config(state='readonly' if movable else 'disabled')
         if not g:
@@ -274,7 +396,10 @@ class App(tk.Tk):
             return
         g.console = CONSOLE_NAMES[self.console_box.get()]
         g.choices = []
+        if g.cover_from in self.RESEARCH:  # search again for this console (never a cover chosen by hand)
+            g.cover, g.cover_from, g.suggestions = '', '', None
         self.recheck()
+        self.queue_auto([g])
         self.refresh(keep=self.games.index(g))
 
     def pick_cover(self):
@@ -284,13 +409,13 @@ class App(tk.Tk):
         path = filedialog.askopenfilename(title='Pick a picture for the cover',
                                           filetypes=[('Pictures', '*.png *.jpg *.jpeg *.webp *.bmp *.gif')])
         if path:
-            g.cover = path
+            g.cover, g.cover_from = path, 'pc'
             self.refresh(keep=self.games.index(g))
 
     def use_tile(self):
         g = self.selected()
         if g:
-            g.cover = ''
+            g.cover, g.cover_from = '', 'tile'
             self.refresh(keep=self.games.index(g))
 
     # ---- adding ----
@@ -376,6 +501,156 @@ class App(tk.Tk):
             messagebox.showinfo('Still adding', 'Games are being copied. Close the window when it says Done.')
             return
         shutil.rmtree(self.work, ignore_errors=True)
+        self.destroy()
+
+
+class CoverPicker(tk.Toplevel):
+    """Change cover: ten pictures from the search; Reroll shows the next ten. A click uses one."""
+    THUMB = 116
+
+    def __init__(self, app, game):
+        super().__init__(app)
+        self.app, self.game = app, game
+        self.title(f'Change cover - {game.title}')
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+        self.token = 0          # results of an older batch are ignored
+        self.images = []        # keeps the previews alive
+        self.batch = []
+        self.q = queue.Queue()
+        self.pool = ThreadPoolExecutor(max_workers=5)
+        if getattr(game, 'suggestions', None) is None or game.suggestions.query != cs.query_for(game.title, game.console):
+            game.suggestions = None
+        else:
+            game.suggestions.restart()  # each opening starts from the first ten
+        self.first_load = True
+
+        head = ttk.Frame(self, padding=(16, 12, 16, 4))
+        head.pack(fill='x')
+        ttk.Label(head, text=game.title, font=('Segoe UI Semibold', 13)).pack(anchor='w')
+        self.status = ttk.Label(head, text='', style='Muted.TLabel')
+        self.status.pack(anchor='w')
+        grid = ttk.Frame(self, padding=(16, 6))
+        grid.pack()
+        self.cells = []
+        for i in range(10):
+            b = tk.Button(grid, bg=PANEL, activebackground='#24406a', relief='flat', bd=0,
+                          width=self.THUMB, height=self.THUMB, highlightthickness=2,
+                          highlightbackground=PANEL, highlightcolor=ACCENT, cursor='hand2',
+                          command=lambda k=i: self.choose(k))
+            b.grid(row=i // 5, column=i % 5, padx=4, pady=4)
+            self.cells.append(b)
+        foot = ttk.Frame(self, padding=(16, 8, 16, 14))
+        foot.pack(fill='x')
+        self.reroll_btn = ttk.Button(foot, text='Reroll (10 more)', command=self.load)
+        self.reroll_btn.pack(side='left')
+        ttk.Button(foot, text='From PC...', command=self.from_pc).pack(side='left', padx=6)
+        ttk.Button(foot, text='Name tile', command=self.tile).pack(side='left')
+        ttk.Button(foot, text='Close', command=self.close).pack(side='right')
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        self.after(100, self._poll)
+        self.load()
+
+    def load(self):
+        """The next ten results: the list first, then each preview as it arrives."""
+        self.token += 1
+        token = self.token
+        self.batch = []
+        self.images = [None] * 10
+        blank = tk.PhotoImage(width=self.THUMB, height=self.THUMB)
+        self._blank = blank
+        for b in self.cells:
+            b.config(image=blank, state='disabled')
+        self.reroll_btn.config(state='disabled')
+        self.status.config(text='Searching...')
+        game = self.game
+
+        sugg = getattr(game, 'suggestions', None) or cs.Suggestions(game.title, game.console)
+        game.suggestions = sugg  # set here, on the main thread
+
+        def work():
+            try:
+                batch = sugg.next_ten()
+            except Exception:
+                self.q.put((token, 'list', None))
+                return
+            self.q.put((token, 'list', batch))
+            for k, (full, small) in enumerate(batch):
+                self.pool.submit(lambda k=k, small=small, full=full:
+                                 self.q.put((token, 'thumb', (k, cs.fetch_image(small) or cs.fetch_image(full)))))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _poll(self):
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        while True:
+            try:
+                token, kind, value = self.q.get_nowait()
+            except queue.Empty:
+                break
+            if token != self.token:
+                continue
+            if kind == 'list':
+                if value is None:
+                    self.status.config(text='No internet, or the search did not answer. Try Reroll in a moment.')
+                elif not value:
+                    self.status.config(text='Nothing found for this name. Try From PC or the name tile.')
+                else:
+                    self.batch = value
+                    self.status.config(text='Click a picture to use it as the cover.')
+                self.reroll_btn.config(state='normal')
+            elif kind == 'thumb':
+                k, im = value
+                if im is not None and k < len(self.cells):
+                    im = im.copy()
+                    im.thumbnail((self.THUMB, self.THUMB))
+                    self.images[k] = ImageTk.PhotoImage(im)
+                    self.cells[k].config(image=self.images[k], state='normal')
+            elif kind == 'full':
+                self.got_full(value)
+        self.after(100, self._poll)
+
+    def choose(self, k):
+        if k >= len(self.batch) or self.images[k] is None:
+            return
+        full, small = self.batch[k]
+        self.status.config(text='Getting the full picture...')
+        token = self.token
+        self.pool.submit(lambda: self.q.put((token, 'full', cs.best_picture(full, small))))
+
+    def got_full(self, im):
+        if im is None:
+            self.status.config(text='That picture would not download. Pick another one.')
+            return
+        try:
+            path = os.path.join(tempfile.mkdtemp(prefix='web', dir=self.app.work), 'cover.png')
+            im.save(path)
+        except Exception:
+            self.status.config(text='That picture could not be saved. Pick another one.')
+            return
+        self.app.set_cover(self.game, path, 'picked')
+        self.close()
+
+    def from_pc(self):
+        path = filedialog.askopenfilename(parent=self, title='Pick a picture for the cover',
+                                          filetypes=[('Pictures', '*.png *.jpg *.jpeg *.webp *.bmp *.gif')])
+        if path:
+            self.app.set_cover(self.game, path, 'pc')
+            self.close()
+
+    def tile(self):
+        self.app.set_cover(self.game, '', 'tile')
+        self.close()
+
+    def close(self):
+        self.token += 1
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.grab_release()
         self.destroy()
 
 

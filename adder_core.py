@@ -100,6 +100,7 @@ class Game:
     note: str = ''           # what will be done to it, in plain words
     fennel: bool = False     # a TIC-80 cart written in Fennel: converted to Lua
     origin: str = ''         # the .zip it came from, if any
+    cover_from: str = ''     # 'searching', 'online', 'none' (nothing found online), 'pc'
 
     @property
     def stem(self):
