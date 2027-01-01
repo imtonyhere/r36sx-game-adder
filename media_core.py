@@ -45,7 +45,10 @@ LANGUAGES = {'jpn': 'Japanese', 'eng': 'English', 'kor': 'Korean', 'chi': 'Chine
              'tam': 'Tamil', 'hin': 'Hindi', 'spa': 'Spanish', 'fre': 'French', 'fra': 'French',
              'ger': 'German', 'deu': 'German', 'ita': 'Italian', 'por': 'Portuguese', 'rus': 'Russian',
              'en': 'English', 'ja': 'Japanese', 'ko': 'Korean', 'zh': 'Chinese', 'ta': 'Tamil', 'hi': 'Hindi',
-             'es': 'Spanish', 'fr': 'French', 'de': 'German', 'it': 'Italian', 'pt': 'Portuguese', 'ru': 'Russian'}
+             'es': 'Spanish', 'fr': 'French', 'de': 'German', 'it': 'Italian', 'pt': 'Portuguese', 'ru': 'Russian',
+             'tel': 'Telugu', 'te': 'Telugu', 'mal': 'Malayalam', 'ml': 'Malayalam', 'kan': 'Kannada', 'kn': 'Kannada',
+             'ben': 'Bengali', 'bn': 'Bengali', 'mar': 'Marathi', 'mr': 'Marathi', 'pan': 'Punjabi', 'pa': 'Punjabi',
+             'ara': 'Arabic', 'ar': 'Arabic'}
 # pictures with these names belong to the videos or songs beside them
 ART_NAMES = {'poster', 'cover', 'folder', 'front', 'fanart', 'banner', 'thumb', 'backdrop', 'logo'}
 _DOC_TEXT = re.compile(r'(?:read[ _.-]?me\b.*|(?:licen[cs]e|changelog|changes|history|notes?|manual|install|info'
@@ -89,6 +92,8 @@ class Item:
     tags: dict = field(default_factory=dict)
     convert: bool = False     # True = to MP3 192k
     album_dir: str = ''
+    language: str = ''        # music: the folder Music\<language>\<genre>\ and the tags written
+    genre: str = ''
     # background
     fit: str = 'fill'         # 'fill' | 'fit'
 
@@ -218,6 +223,144 @@ def pick_subs(info, lang='eng'):
 def language_name(code):
     """'jpn' -> 'Japanese'; an unknown code is returned as it is."""
     return LANGUAGES.get(code.lower(), code)
+
+
+# ---- music sorting: Music\<language>\<genre>\<album>\ ----
+OTHER = 'Other'
+MUSIC_LANGUAGES = ['Tamil', 'English', 'Hindi', 'Telugu', 'Malayalam', 'Kannada', 'Bengali', 'Marathi', 'Punjabi',
+                   'Korean', 'Japanese', 'Chinese', 'Arabic', 'Spanish', 'French', 'German', 'Italian', 'Portuguese',
+                   'Russian', 'Instrumental']
+MUSIC_GENRES = ['Melody', 'Pop', 'Rock', 'Hip Hop', 'Rap', 'R&B', 'Electronic', 'EDM', 'Lo-fi', 'Jazz', 'Blues',
+                'Classical', 'Carnatic', 'Folk', 'Devotional', 'Soundtrack', 'Kuthu', 'Gaana', 'Metal', 'Indie',
+                'Country', 'Reggae', 'K-pop', 'Anime']
+# writing systems: a title in Tamil letters is a Tamil song, and so on (Latin letters say nothing)
+_SCRIPTS = [(0x0B80, 0x0BFF, 'Tamil'), (0x0900, 0x097F, 'Hindi'), (0x0C00, 0x0C7F, 'Telugu'),
+            (0x0C80, 0x0CFF, 'Kannada'), (0x0D00, 0x0D7F, 'Malayalam'), (0x0980, 0x09FF, 'Bengali'),
+            (0x0A00, 0x0A7F, 'Punjabi'), (0xAC00, 0xD7AF, 'Korean'), (0x1100, 0x11FF, 'Korean'),
+            (0x3040, 0x30FF, 'Japanese'), (0x0600, 0x06FF, 'Arabic'), (0x4E00, 0x9FFF, 'Chinese')]
+_LANG_WORDS = {w.lower(): w for w in MUSIC_LANGUAGES}
+_LANG_WORDS.update({'kollywood': 'Tamil', 'tollywood': 'Telugu', 'bollywood': 'Hindi', 'mollywood': 'Malayalam',
+                    'kpop': 'Korean', 'k-pop': 'Korean', 'jpop': 'Japanese', 'j-pop': 'Japanese'})
+_GENRE_WORDS = {g.lower(): g for g in MUSIC_GENRES}
+_GENRE_WORDS.update({'hiphop': 'Hip Hop', 'lofi': 'Lo-fi', 'ost': 'Soundtrack', 'bgm': 'Soundtrack',
+                     'melodies': 'Melody', 'film': 'Soundtrack', 'movie': 'Soundtrack', 'kpop': 'K-pop'})
+
+
+def _words(text):
+    return re.findall(r"[a-z&']+", text.lower())  # 'Tamil-songs' and 'Hip-Hop' split into words
+
+
+def script_language(text):
+    """The language its letters show ('' for Latin letters or none)."""
+    counts = {}
+    for ch in text:
+        o = ord(ch)
+        for lo, hi, lang in _SCRIPTS:
+            if lo <= o <= hi:
+                counts[lang] = counts.get(lang, 0) + 1
+    if counts.get('Japanese') and counts.get('Chinese'):  # kanji with kana is Japanese
+        counts['Japanese'] += counts.pop('Chinese')
+    return max(counts, key=counts.get) if counts else ''
+
+
+def folder_word(path, table):
+    """A known word in the names of the folders holding the file ('Tamil songs' -> Tamil), nearest first."""
+    parts = os.path.normpath(os.path.dirname(path)).split(os.sep)
+    for part in reversed(parts[-4:]):
+        words = _words(part)
+        for i in range(len(words)):
+            for size in (2, 1):
+                key = ' '.join(words[i:i + size]) if size == 2 else words[i]
+                if key in table:
+                    return table[key]
+                if size == 2 and key.replace(' ', '') in table:
+                    return table[key.replace(' ', '')]
+    return ''
+
+
+def music_language(item):
+    """Tag first, then the letters of the title/artist/album, then the folder names; else Other."""
+    # file tag, else the sound stream's (OGG/Opus keep their tags there); M4A's 'und' and the like are skipped below
+    tag = (item.tags.get('language') or item.tags.get('lang') or '').split(';')[0].strip()
+    if tag:
+        name = _LANG_WORDS.get(language_name(tag).lower())  # known languages only: 'und', 'zxx', 'mul'... are skipped
+        if name:
+            return name
+    text = ' '.join(item.tags.get(k, '') for k in ('title', 'artist', 'album', 'album_artist')) + ' ' + item.name
+    return script_language(text) or folder_word(item.source, _LANG_WORDS) or OTHER
+
+
+def music_genre(item):
+    """Genre tag (the first of several), else a genre word in the folder names; else Other."""
+    tag = re.split(r'[;/|]', item.tags.get('genre', '') or '')[0].strip()
+    tag = re.sub(r'^\(\d+\)\s*', '', tag).strip()
+    if tag and not tag.isdigit():
+        known = _GENRE_WORDS.get(tag.lower()) or _GENRE_WORDS.get(' '.join(_words(tag))) or \
+            _GENRE_WORDS.get(''.join(_words(tag)))
+        return known or (tag.title() if tag.islower() or tag.isupper() else tag)[:30]
+    return folder_word(item.source, _GENRE_WORDS) or OTHER
+
+
+def _tag_changes(item):
+    """-metadata arguments for the genre/language the person chose, when they differ from the file's own."""
+    args = []
+    if item.genre and item.genre != OTHER and item.genre.lower() != (item.tags.get('genre') or '').strip().lower():
+        args += ['-metadata', f'genre={item.genre}']
+    if os.path.splitext(item.source)[1].lower() in ('.m4a', '.aac', '.wav') and not item.convert:
+        return args  # M4A has no standard language tag (and WAV/AAC tags are not rewritten)
+    have = (item.tags.get('language') or '').strip()
+    if item.language and item.language not in (OTHER, 'Instrumental') and \
+            item.language.lower() not in (have.lower(), language_name(have).lower() if have else ''):
+        args += ['-metadata', f'language={item.language}']
+    return args
+
+
+RETAG_KINDS = {'.mp3', '.flac', '.ogg', '.opus', '.m4a'}  # files whose tags FFmpeg can rewrite without re-encoding
+
+
+def needs_retag(item):
+    return not item.convert and os.path.splitext(item.source)[1].lower() in RETAG_KINDS and bool(_tag_changes(item))
+
+
+def retag_command(item, out_path):
+    """Same sound, same pictures, new genre/language tags (stream copy: no quality loss)."""
+    ext = os.path.splitext(item.source)[1].lower()
+    changes = _tag_changes(item)
+    if ext in ('.ogg', '.opus'):  # Vorbis comments live on the sound stream, not the file
+        changes = [('-metadata:s:a:0' if c == '-metadata' else c) for c in changes]
+        keep = ['-map_metadata', '0', '-map_metadata:s:a:0', '0:s:a:0']
+    else:
+        keep = ['-map_metadata', '0']
+    extra = ['-id3v2_version', '3'] if ext == '.mp3' else []
+    # OGG/Opus cannot take a cover picture stream back in: keep only the sound (the album cover.jpg is made
+    # from the original file)
+    streams = ['-map', '0:a'] if ext in ('.ogg', '.opus') else ['-map', '0']
+    return [_tool(), '-y', '-v', 'error', *LOCAL_ONLY, '-i', os.path.abspath(item.source), *streams, '-c', 'copy',
+            *keep, *changes, *extra, os.path.abspath(out_path)]
+
+
+def _written_tags(path):
+    info = probe(path)
+    tags = {}
+    for s in _streams(info, 'audio')[:1]:
+        tags.update(_tags(s))
+    tags.update(_tags(info.get('format', {})))
+    return tags
+
+
+def run_retag(item, out_path, stop=threading.Event()):
+    part = _part_name(os.path.abspath(out_path))
+    try:
+        _run(retag_command(item, part), stop=stop)
+        got = _written_tags(part)  # FFmpeg can succeed and still not write a tag: look before trusting it
+        for key, value in (c.split('=', 1) for c in _tag_changes(item) if '=' in c):
+            if (got.get(key) or '').strip().lower() != value.lower():
+                raise ConvertError(f'the {key} tag could not be written into this file')
+        if not all(got.get(k) == v for k, v in item.tags.items() if k in ('title', 'artist', 'album')):
+            raise ConvertError('rewriting the tags lost the title, artist or album')
+        os.rename(part, out_path)
+    finally:
+        _remove(part)
 
 
 def audio_language(info):
@@ -542,6 +685,8 @@ def _classify_music(item):
     item.title = item.tags.get('title') or clean_title(os.path.splitext(item.name)[0])
     item.album_dir = (item.tags.get('album', '').strip() or item.tags.get('artist', '').strip()
                       or os.path.basename(os.path.dirname(item.source)))
+    item.language = music_language(item)
+    item.genre = music_genre(item)
 
 
 def classify(path):
@@ -636,7 +781,8 @@ def destination(item):
     elif item.kind == 'text':
         folders, file = ['Books'], safe_name(item.title or clean_title(stem)) + ext.lower()
     elif item.kind == 'music':
-        folders = ['Music', item.album_dir or os.path.basename(os.path.dirname(item.source))]
+        folders = ['Music', item.language or OTHER, item.genre or OTHER,
+                   item.album_dir or os.path.basename(os.path.dirname(item.source))]
         file = safe_name(stem) + ('.mp3' if item.convert else ext.lower())
     elif item.kind == 'background':
         folders, file = ['frogui', 'wallpapers'], safe_name(stem) + '.jpg'
@@ -969,7 +1115,7 @@ def needs_convert(path, info):
 
 def music_command(item, out_path):
     return [_tool(), '-y', '-v', 'error', *LOCAL_ONLY, '-i', os.path.abspath(item.source), '-map', '0:a:0',
-            '-c:a', 'libmp3lame', '-b:a', '192k', '-map_metadata', '0', '-id3v2_version', '3', '-vn',
+            '-c:a', 'libmp3lame', '-b:a', '192k', '-map_metadata', '0', *_tag_changes(item), '-id3v2_version', '3', '-vn',
             os.path.abspath(out_path)]
 
 
@@ -1338,7 +1484,7 @@ def readme_text():
             '\n'
             'Made on the PC by the Game Adder (Media tab). The console only reads this card.\n'
             '\n'
-            'Music\\   one folder for each album or singer\n'
+            'Music\\   Language\\Genre\\Album (for example Music\\Tamil\\Melody\\<album>)\n'
             'Videos\\  films in folders; series in Series\\Season N\\\n'
             'Books\\   Books, Manga and Manhwa as page pictures; .epub and .txt files as they are\n'
             '\n'

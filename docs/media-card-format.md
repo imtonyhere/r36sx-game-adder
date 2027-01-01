@@ -1,12 +1,12 @@
 # Media card format (what the Media Adder writes, what the console's media hub reads)
 
 Console screen 640x480. The media card goes in the console's second card slot and is read-only on the console;
-everything is prepared on the PC by the Media tab of the Game Adder.
+everything is prepared on the PC by the Media tab of the Console Game and Media Adder.
 
 ## Card layout
 ```
 <media card root>\
-  Music\<Artist or Album>\<songs>          + cover.jpg per album folder, optional *.lrc lyrics beside songs
+  Music\<Language>\<Genre>\<Album or Artist>\<songs>   + cover.jpg per album folder, optional *.lrc beside songs
   Music\Playlists\*.m3u                    playlists made on the PC (relative paths)
   Videos\<Folder>\<video>.mp4              + <video>.jpg poster, optional <video>.txt description
   Videos\<Series>\Season N\SxxEyy - Title.mp4   series (anime): + series.json, cover.jpg (key art)
@@ -40,7 +40,13 @@ setting reads that folder), as 640x480 JPG/PNG.
   (WMA, ALAC in M4A if unsupported, APE...) to MP3 192 kbps, keeping the tags (title, artist, album, genre, year,
   track number).
 - `cover.jpg` in each album folder, 300x300, taken from the embedded picture when there is one.
-- Genre comes from the tags; songs without one are "Other".
+- Sorted into folders `Music\<Language>\<Genre>\<Album>\`. Language: the `language` tag, else the letters of
+  the title/artist/album (Tamil, Devanagari, Hangul, kana...), else a language word in the source folder names
+  ("Tamil songs", "Bollywood"), else "Other". Genre: the first `genre` tag, else a genre word in the folder names,
+  else "Other". Both can be changed on the PC (several songs at once).
+- The chosen language and genre are also written into the song's own tags (`language`, `genre`; stream copy, no
+  quality loss), so the folders and the tags agree. M4A, AAC and WAV get the genre only (no standard language tag);
+  "Other" and "Instrumental" are never written as a language. Read the folder for the language, the tags for the rest.
 
 ## Photos (screenshots are made on the console; only backgrounds are added)
 - Backgrounds: 640x480 exactly (fill and centre-crop, or letterbox when the user chooses "fit"), JPG quality 90,

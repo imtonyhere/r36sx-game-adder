@@ -1,4 +1,5 @@
-"""Game Adder for the R36SX card: pick games, check the list, press Add to card.
+"""Console Game and Media Adder for the R36SX card: pick games, check the list, press Add to card.
+Keys in the lists: Up/Down move, R removes; on the Games tab P changes the picture, N uses the name tile.
 Works offline; with "Find covers online" ticked it also looks for covers on the internet."""
 import datetime
 import os
@@ -29,10 +30,26 @@ def human(n):
         n /= 1024
 
 
+def step_list(tree, step):
+    """Move the selection one line up or down and keep it in view (both tabs use this)."""
+    rows = tree.get_children()
+    if not rows:
+        return
+    sel = tree.selection()
+    if sel:
+        at = rows.index(sel[-1] if step > 0 else sel[0]) + step
+    else:
+        at = 0 if step > 0 else len(rows) - 1
+    at = max(0, min(len(rows) - 1, at))
+    tree.selection_set(rows[at])
+    tree.focus(rows[at])
+    tree.see(rows[at])
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title('Game Adder - R36SX  (games and media)')
+        self.title('Console Game and Media Adder - R36SX')
         self.geometry('1180x680')
         self.minsize(820, 480)
         self.configure(bg=BG)
@@ -40,6 +57,7 @@ class App(tk.Tk):
         self.games = []
         self.card = ''
         self.preview = None
+        self.picker = None      # the Change cover window while it is open
         self.busy = False
         self.buttons = []
         self.online = tk.BooleanVar(value=True)
@@ -89,6 +107,9 @@ class App(tk.Tk):
                     borderwidth=0)
         s.configure('Treeview.Heading', background=BG, foreground=MUTED, font=('Segoe UI Semibold', 9))
         s.map('Treeview', background=[('selected', '#24406a')])
+        s.configure('List.Vertical.TScrollbar', background='#8494b2', troughcolor='#0a0f1a', bordercolor=BG,
+                    arrowcolor=TEXT, lightcolor='#8494b2', darkcolor='#8494b2', arrowsize=18, gripcount=0)
+        s.map('List.Vertical.TScrollbar', background=[('active', ACCENT), ('pressed', ACCENT)])
         s.configure('TCombobox', fieldbackground=BG, background=PANEL, foreground=TEXT, arrowcolor=TEXT)
         s.map('TCombobox', fieldbackground=[('readonly', BG), ('disabled', PANEL)],
               foreground=[('readonly', TEXT), ('disabled', '#5a6476')],
@@ -112,21 +133,22 @@ class App(tk.Tk):
         self.book = book
         top = ttk.Frame(page, padding=(16, 12, 16, 6))
         top.pack(fill='x')
-        ttk.Label(top, text='Game Adder', style='Title.TLabel').pack(side='left')
-        self.card_label = ttk.Label(top, text='', style='Muted.TLabel')
-        self.card_label.pack(side='left', padx=16)
+        # buttons first: when the window is narrow the card line shrinks, never the buttons
         self._btn(ttk.Button(top, text='Choose card folder...', command=self.choose_card)).pack(side='right')
         self._btn(ttk.Button(top, text='Find card', command=self.find_card)).pack(side='right', padx=6)
+        ttk.Label(top, text='Console Game and Media Adder', style='Title.TLabel').pack(side='left')
+        self.card_label = ttk.Label(top, text='', style='Muted.TLabel')
+        self.card_label.pack(side='left', padx=16)
 
         bar = ttk.Frame(page, padding=(16, 4))
         bar.pack(fill='x')
         self._btn(ttk.Button(bar, text='+ Add game files...', command=self.pick_files)).pack(side='left')
         self._btn(ttk.Button(bar, text='+ Add a folder...', command=self.pick_folder)).pack(side='left', padx=6)
         self._btn(ttk.Button(bar, text='Remove from list', command=self.remove_selected)).pack(side='left', padx=6)
-        ttk.Label(bar, text='Games are only copied when you press "Add to card".',
-                  style='Muted.TLabel').pack(side='right')
         ttk.Checkbutton(bar, text='Find covers online', variable=self.online,
                         command=self.online_changed).pack(side='left', padx=(14, 0))
+        ttk.Label(bar, text='Games are only copied when you press "Add to card".',
+                  style='Muted.TLabel').pack(side='right')
 
         mid = ttk.Frame(page, padding=(16, 6))
         mid.pack(fill='both', expand=True)
@@ -138,8 +160,8 @@ class App(tk.Tk):
         self.tree.heading('what', text='WHAT HAPPENS')
         self.tree.column('#0', width=230)
         self.tree.column('console', width=170)
-        self.tree.column('cover', width=110)
-        self.tree.column('what', width=300)
+        self.tree.column('cover', width=150)
+        self.tree.column('what', width=260)
         self.tree.tag_configure('bad', foreground=BAD)
         self.tree.tag_configure('ask', foreground=WARN)
         self.tree.bind('<<TreeviewSelect>>', lambda e: self.show_selected())
@@ -168,19 +190,64 @@ class App(tk.Tk):
         self.cover_btn.pack(side='left')
         self.tile_btn = ttk.Button(row, text='Name tile', command=self.use_tile, state='disabled', style='Small.TButton')
         self.tile_btn.pack(side='left', padx=(6, 0))
+        self.scroll = ttk.Scrollbar(mid, orient='vertical', command=self.tree.yview, style='List.Vertical.TScrollbar')
+        self.tree.configure(yscrollcommand=self.scroll.set)
+        self.scroll.pack(side='right', fill='y')
         self.tree.pack(side='left', fill='both', expand=True)  # after the panel: the panel keeps its width
 
-        bottom = ttk.Frame(page, padding=(16, 8, 16, 14))
-        bottom.pack(fill='x')
-        self.summary = ttk.Label(bottom, text='', style='Muted.TLabel')
-        self.summary.pack(side='left')
+        hints = ttk.Frame(page, padding=(16, 0))
+        hints.pack(side='bottom', fill='x', before=mid)
+        self.pos = ttk.Label(hints, text='', style='Muted.TLabel')
+        self.pos.pack(side='left')
+        ttk.Label(hints, text='Keys: Up/Down move   R remove   P picture   N name tile',
+                  style='Muted.TLabel').pack(side='right')
+        bottom = ttk.Frame(page, padding=(16, 6, 16, 14))
+        bottom.pack(side='bottom', fill='x', before=hints)  # the bottom rows keep their room; the list shrinks
         self.go = ttk.Button(bottom, text='Add to card', style='Go.TButton', command=self.add_to_card)
         self.go.pack(side='right')
+        self.summary = ttk.Label(bottom, text='', style='Muted.TLabel')
+        self.summary.pack(side='left', fill='x', expand=True)  # after the button: the button keeps its room
         self.refresh()
+        self.bind_all('<Key>', self.on_key, add='+')
 
     def _btn(self, b):
         self.buttons.append(b)
         return b
+
+    # ---- keys ----
+    def on_key(self, e):
+        """Up/Down move through the list, R removes, P picture, N name tile. Not while typing in a box,
+        not while adding to the card, and only for the tab that is showing."""
+        w = self.focus_get()
+        if w is None or w.winfo_toplevel() is not self:  # a Change cover window or a message box is open
+            return
+        if self.grab_current() is not None or (self.picker is not None and self.picker.winfo_exists()):
+            return  # the Change cover window is open (it holds the mouse, maybe not the keyboard)
+        if w.winfo_class() in ('Entry', 'TEntry', 'TCombobox', 'Spinbox', 'TSpinbox', 'Text'):
+            return
+        if e.state & 0x4 or e.state & 0x20000:  # Ctrl or Alt held: leave the key to Windows
+            return
+        key = e.keysym.lower()
+        on_games = self.book.index('current') == 0
+        target = self if on_games else self.media
+        if target is None or getattr(target, 'busy', False):
+            return
+        if key in ('up', 'down'):
+            # the list itself moves on Up/Down when it has the focus and knows its line; otherwise we do it
+            if w is not target.tree or not target.tree.focus():
+                step_list(target.tree, -1 if key == 'up' else 1)
+            return 'break'
+        if key == 'r':
+            target.remove_selected()
+            return 'break'
+        if on_games and key == 'p':
+            g = self.selected()
+            if g and not g.problem:
+                self.change_cover() if self.online.get() else self.pick_cover()
+            return 'break'
+        if on_games and key == 'n':
+            self.use_tile()
+            return 'break'
 
     # ---- the card ----
     def set_card(self, root):
@@ -245,7 +312,11 @@ class App(tk.Tk):
 
     def selected(self):
         sel = self.tree.selection()
-        return self.games[int(sel[0])] if sel else None
+        return self.games[int(sel[0])] if sel and int(sel[0]) < len(self.games) else None
+
+    def at(self, g):
+        """Where this very game is in the list (not an equal-looking one), or None."""
+        return next((i for i, x in enumerate(self.games) if x is g), None)
 
     # ---- covers from the internet ----
     # cover_from: ''         nothing chosen yet (may be searched)
@@ -254,6 +325,7 @@ class App(tk.Tk):
     #             'none'      searched, nothing found          'failed' the search could not reach the internet
     #             'picked'    chosen in Change cover            'pc'     a picture from the PC
     #             'tile'      the person chose the name tile   (the last three are never replaced)
+    #             'pack'      a picture that came with the game (beside it, in its .zip, or in an IMAGES folder)
     RESEARCH = ('online', 'none', 'failed', 'searching')
 
     def queue_auto(self, games):
@@ -296,7 +368,7 @@ class App(tk.Tk):
                 g, seq, path, source, sugg, state = self.results.get_nowait()
             except queue.Empty:
                 break
-            if g not in self.games or g.cover_from != 'searching' or getattr(g, 'search_seq', 0) != seq:
+            if self.at(g) is None or g.cover_from != 'searching' or getattr(g, 'search_seq', 0) != seq:
                 continue  # removed, chosen by hand, or searched again since (new console)
             if getattr(g, 'suggestions', None) is None:
                 g.suggestions = sugg
@@ -307,7 +379,7 @@ class App(tk.Tk):
             changed = True
         if changed:
             sel = self.selected()
-            self.refresh(keep=self.games.index(sel) if sel in self.games else None)
+            self.refresh(keep=self.at(sel) if sel else None)
         self.after(150, self._poll)
 
     def online_changed(self):
@@ -336,17 +408,18 @@ class App(tk.Tk):
 
     def set_cover(self, g, path, source):
         """A cover chosen in the Change cover window (or '' for the name tile)."""
-        if g not in self.games:
+        if self.at(g) is None:
             return
         g.cover, g.cover_from, g.note = path, source, ''
-        self.refresh(keep=self.games.index(g))
+        self.refresh(keep=self.at(g))
 
     def remove_selected(self):
         g = self.selected()
         if g:
-            self.games.remove(g)
+            at = self.at(g)
+            del self.games[at]
             self.recheck()
-            self.refresh()
+            self.refresh(keep=min(at, len(self.games) - 1) if self.games else None, show=True)
 
     def describe(self, g):
         if g.problem:
@@ -362,21 +435,30 @@ class App(tk.Tk):
             parts.append('keeps the cover already on the card')
         return ', '.join(parts) or 'ready'
 
-    def refresh(self, keep=None):
+    def refresh(self, keep=None, show=False):
+        """keep: line to pick after the rebuild (default: the game picked now). The view stays where it
+        was; show=True also scrolls the picked line into view (after a key press)."""
+        if keep is None:
+            keep = self.at(self.selected()) if self.selected() else None
+        top = self.tree.yview()[0]
         core.recheck_sources(self.games)
         self.tree.delete(*self.tree.get_children())
         for i, g in enumerate(self.games):
             console = core.CONSOLES[g.console][0] if g.console else '?'
             cover = {'searching': 'searching...', 'online': 'found online', 'picked': 'chosen online',
                      'none': 'name tile (none found)', 'failed': 'name tile (search failed)',
-                     'pc': 'your picture', 'tile': 'name tile'}.get(g.cover_from,
+                     'pc': 'your picture', 'tile': 'name tile', 'pack': 'came with the game'}.get(g.cover_from,
                                                                    'your picture' if g.cover else 'name tile')
             tag = 'bad' if g.problem else 'ask' if g.choices else ''
             label = g.name + (f'  (from {g.origin})' if g.origin else '')
             self.tree.insert('', 'end', iid=str(i), text=label,
                              values=(console, '' if g.problem else cover, self.describe(g)), tags=(tag,))
-        if keep is not None and keep < len(self.games):
+        if keep is not None and 0 <= keep < len(self.games):
             self.tree.selection_set(str(keep))
+            self.tree.focus(str(keep))
+        self.tree.yview_moveto(top)
+        if show and keep is not None and 0 <= keep < len(self.games):
+            self.tree.see(str(keep))
         ready = [g for g in self.games if not g.problem]
         skipped = len(self.games) - len(ready)
         text = f'{len(ready)} ready to add'
@@ -394,6 +476,8 @@ class App(tk.Tk):
 
     def show_selected(self):
         g = self.selected()
+        total = len(self.games)
+        self.pos.config(text=(f'{self.at(g) + 1} of {total}' if g else f'{total} in the list') if total else '')
         on = g is not None and not g.problem and not self.busy
         for w in (self.cover_btn, self.tile_btn):
             w.config(state='normal' if on else 'disabled')
@@ -423,23 +507,23 @@ class App(tk.Tk):
             g.cover, g.cover_from, g.suggestions = '', '', None
         self.recheck()
         self.queue_auto([g])
-        self.refresh(keep=self.games.index(g))
+        self.refresh(keep=self.at(g))
 
     def pick_cover(self):
         g = self.selected()
-        if not g:
+        if not g or g.problem or self.busy:
             return
         path = filedialog.askopenfilename(title='Pick a picture for the cover',
                                           filetypes=[('Pictures', '*.png *.jpg *.jpeg *.webp *.bmp *.gif')])
         if path:
             g.cover, g.cover_from = path, 'pc'
-            self.refresh(keep=self.games.index(g))
+            self.refresh(keep=self.at(g))
 
     def use_tile(self):
         g = self.selected()
-        if g:
+        if g and not g.problem and not self.busy:
             g.cover, g.cover_from = '', 'tile'
-            self.refresh(keep=self.games.index(g))
+            self.refresh(keep=self.at(g))
 
     # ---- adding ----
     def add_to_card(self):
@@ -493,8 +577,9 @@ class App(tk.Tk):
         except OSError:
             pass  # the games are on the card; only the PC log could not be written
         for g in done:
-            if g in self.games:
-                self.games.remove(g)
+            i = self.at(g)
+            if i is not None:
+                del self.games[i]
         self.set_card(self.card)
         text = f'{len(done)} game(s) added and checked.'
         if warned:
@@ -551,6 +636,8 @@ class CoverPicker(tk.Toplevel):
         self.resizable(False, False)
         self.transient(app)
         self.grab_set()
+        app.picker = self
+        self.after(50, self.focus_force)  # the keyboard goes to this window too, not the list behind it
         self.token = 0          # results of an older batch are ignored
         self.images = []        # keeps the previews alive
         self.batch = []
@@ -686,6 +773,7 @@ class CoverPicker(tk.Toplevel):
         self.token += 1
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.grab_release()
+        self.app.picker = None
         self.destroy()
 
 

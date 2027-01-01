@@ -1,6 +1,7 @@
 """Checks for the Media Adder logic, in a temporary folder.  python test_media.py"""
 import json
 import os
+import subprocess
 import shutil
 import struct
 import sys
@@ -112,8 +113,8 @@ def plan_checks(tmp):
             (item('book', 'Episode 9.pdf', title='T', book_kind='manhwa', episode=3), j('Books', 'Manhwa', 'T', 'Episode 03')),
             (item('book', 'a.pdf', title='T', book_kind='manhwa'), j('Books', 'Manhwa', 'T', 'Episode 01')),
             (item('text', 'a.epub', title='T'), j('Books', 'T.epub')),
-            (item('music', 'song.wma', album_dir='A/B', convert=True), j('Music', 'A B', 'song.mp3')),
-            (item('music', 'song.flac', album_dir='A'), j('Music', 'A', 'song.flac')),
+            (item('music', 'song.wma', album_dir='A/B', convert=True), j('Music', 'Other', 'Other', 'A B', 'song.mp3')),
+            (item('music', 'song.flac', album_dir='A'), j('Music', 'Other', 'Other', 'A', 'song.flac')),
             (item('background', 'pic.png'), j('frogui', 'wallpapers', 'pic.jpg'))):
         ok(core.destination(it) == want, f'destination {core.destination(it)} != {want}')
     ok(core.estimate_bytes(item('video', 'a.mkv', duration=100)) == int(100 * 564000 / 8 * 1.03), 'video size')
@@ -753,17 +754,113 @@ def picture_checks(tmp):
     ok(not core.is_media_card(j(tmp, 'card')), 'never the games card')
 
 
+def music_sort_checks(tmp):
+    """Music\\<language>\\<genre>\\<album>: from tags, letters, folder names; Other when unknown."""
+    def m(name, folder='x', **tags):
+        it = core.Item(kind='music', source=os.path.join(tmp, folder, name), name=name, tags=tags, album_dir='A')
+        return it
+    ok(core.music_language(m('a.mp3', language='tam')) == 'Tamil', 'language tag code')
+    ok(core.music_language(m('a.mp3', language='tamil')) == 'Tamil', 'language tag word')
+    ok(core.music_language(m('a.mp3', title='\u0b95\u0ba3\u0bcd\u0ba3\u0bbe\u0ba9 \u0b95\u0ba3\u0bcd\u0ba3\u0bc7')) == 'Tamil', 'Tamil letters')
+    ok(core.music_language(m('a.mp3', title='\u0924\u0941\u092e \u0939\u0940 \u0939\u094b')) == 'Hindi', 'Devanagari')
+    ok(core.music_language(m('a.mp3', artist='\ubc29\ud0c4\uc18c\ub144\ub2e8')) == 'Korean', 'Hangul')
+    ok(core.music_language(m('a.mp3', title='\u5922\u306e\u4e2d\u3078')) == 'Japanese', 'kanji with kana is Japanese')
+    ok(core.music_language(m('a.mp3', title='\u6708\u4eae\u4ee3\u8868\u6211\u7684\u5fc3')) == 'Chinese', 'Chinese')
+    ok(core.music_language(m('Kannaana Kanne.mp3', os.path.join('Songs', 'Tamil hits'), title='Kannaana Kanne')) == 'Tamil',
+       'Latin title, Tamil folder')
+    ok(core.music_language(m('x.mp3', 'BOLLYWOOD 2020')) == 'Hindi', 'bollywood folder')
+    ok(core.music_language(m('x.mp3', 'My Music', title='Hello')) == 'Other', 'unknown language is Other')
+    ok(core.music_genre(m('a.mp3', genre='pop')) == 'Pop', 'genre tag tidied')
+    ok(core.music_genre(m('a.mp3', genre='Soundtrack; Tamil')) == 'Soundtrack', 'first of several genres')
+    ok(core.music_genre(m('a.mp3', genre='(13) Pop')) == 'Pop', 'ID3v1 number removed')
+    ok(core.music_genre(m('a.mp3', 'melody songs')) == 'Melody', 'genre from the folder')
+    ok(core.music_genre(m('a.mp3', 'stuff')) == 'Other', 'unknown genre is Other')
+    it = m('song.mp3', title='Hi')
+    it.language, it.genre = 'Tamil', 'Melody'
+    ok(core.destination(it) == 'Music\\Tamil\\Melody\\A\\song.mp3', f'music path {core.destination(it)}')
+    it.tags = {'genre': 'melody', 'language': 'tam'}
+    ok(core._tag_changes(it) == [], 'same genre/language: tags left alone')
+    it.genre = 'Kuthu'
+    ok(core._tag_changes(it) == ['-metadata', 'genre=Kuthu'], 'changed genre is written')
+    it.genre, it.language = 'Other', 'Other'
+    ok(core._tag_changes(it) == [], 'Other is never written into a file')
+    for code, name in (('tel', 'Telugu'), ('mal', 'Malayalam'), ('kan', 'Kannada'), ('ben', 'Bengali'), ('ara', 'Arabic')):
+        ok(core.music_language(m('a.mp3', language=code)) == name, f'language code {code}')
+    for junk in ('und', 'zxx', 'mul', 'XXX'):
+        ok(core.music_language(m('a.mp3', 'Tamil songs', language=junk)) == 'Tamil', f'{junk} is not a language')
+    ok(core.music_language(m('a.mp3', 'Tamil-songs')) == 'Tamil', 'hyphenated folder')
+    ok(core.music_genre(m('a.mp3', 'Hip-Hop')) == 'Hip Hop', 'hyphenated genre folder')
+    ok(core.music_genre(m('a.mp3', genre='Hip-Hop/Rap')) == 'Hip Hop', 'Hip-Hop tag joins Hip Hop')
+
+
+def music_retag_checks(tmp):
+    """A kept song with a new genre/language: same sound bytes, new tags."""
+    j = os.path.join
+    src = j(tmp, 'retag', 'Tamil songs', 'kept.mp3')
+    os.makedirs(os.path.dirname(src))
+    ff('-f', 'lavfi', '-i', 'sine=frequency=500:duration=2', '-metadata', 'title=Kept', '-metadata', 'genre=melody',
+       '-c:a', 'libmp3lame', '-b:a', '128k', src)
+    it = core.classify(src)
+    ok((it.language, it.genre, it.convert) == ('Tamil', 'Melody', False), f'classified {it.language} {it.genre}')
+    ok(core.needs_retag(it), 'Tamil from the folder is written into the tags')
+    it.genre = 'Kuthu'
+    out = j(tmp, 'retag', 'out.mp3')
+    core.run_retag(it, out)
+    tags = core._tags(core.probe(out)['format'])
+    ok(tags.get('genre') == 'Kuthu' and tags.get('language') == 'Tamil' and tags.get('title') == 'Kept', f'retagged {tags}')
+
+    def sound(path):
+        r = subprocess.run([core.find_ffmpeg()[0], '-v', 'error', '-i', path, '-map', '0:a', '-c', 'copy', '-f', 'md5', '-'],
+                           capture_output=True, text=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        return r.stdout.strip()
+    ok(sound(src) and sound(src) == sound(out), 'retag keeps the sound byte for byte')
+    wma = j(tmp, 'retag', 'Tamil songs', 'conv.wma')
+    ff('-f', 'lavfi', '-i', 'sine=duration=1', '-metadata', 'title=C', '-c:a', 'wmav2', wma)
+    w = core.classify(wma)
+    w.genre = 'Folk'
+    core.run_music(w, j(tmp, 'retag', 'conv.mp3'))
+    tags = core._tags(core.probe(j(tmp, 'retag', 'conv.mp3'))['format'])
+    ok(tags.get('genre') == 'Folk' and tags.get('language') == 'Tamil', f'converted song gets the tags {tags}')
+    # M4A: the track's 'und' is not a language; genre rewritten in the normal iTunes tag, title kept
+    m4a = j(tmp, 'retag', 'Tamil songs', 'plain.m4a')
+    ff('-f', 'lavfi', '-i', 'sine=duration=2', '-metadata', 'title=Plain', '-metadata', 'artist=Someone',
+       '-metadata', 'genre=melody', '-c:a', 'aac', m4a)
+    a4 = core.classify(m4a)
+    ok(a4.language == 'Tamil', f'm4a und skipped: {a4.language}')
+    a4.genre = 'Kuthu'
+    core.run_retag(a4, j(tmp, 'retag', 'plain_out.m4a'))
+    raw = open(j(tmp, 'retag', 'plain_out.m4a'), 'rb').read()
+    ok(b'\xa9nam' in raw and b'\xa9gen' in raw and b'mdta' not in raw and b'Kuthu' in raw, 'm4a keeps iTunes-style tags')
+    # OGG and Opus: comments on the sound stream really change
+    for ext, codec in (('.ogg', 'libvorbis'), ('.opus', 'libopus')):
+        src2 = j(tmp, 'retag', 'Tamil songs', 'v' + ext)
+        try:
+            ff('-f', 'lavfi', '-i', 'sine=duration=2:sample_rate=48000', '-metadata:s:a:0', 'title=V',
+               '-metadata:s:a:0', 'genre=melody', '-metadata:s:a:0', 'language=tam', '-c:a', codec, src2)
+        except core.ConvertError:
+            continue  # this FFmpeg build has no such encoder
+        v = core.classify(src2)
+        ok(v.language == 'Tamil', f'{ext} stream language tag read: {v.language}')
+        v.genre = 'Kuthu'
+        out2 = j(tmp, 'retag', 'v_out' + ext)
+        core.run_retag(v, out2)
+        got = core._written_tags(out2)
+        ok(got.get('genre') == 'Kuthu' and got.get('title') == 'V' and core.language_name(got.get('language', '')) == 'Tamil', f'{ext} retag {got}')
+
+
 def main():
     tmp = tempfile.mkdtemp()
     try:
         name_checks(tmp)
         plan_checks(tmp)
+        music_sort_checks(tmp)
         if all(core.find_ffmpeg()):
             video_checks(tmp)
             plan_video_checks(tmp)
             security_checks(tmp)
             picture_sub_checks(tmp)
             music_checks(tmp)
+            music_retag_checks(tmp)
         else:
             print('  (FFmpeg not found: video and music runs skipped)')
         book_checks(tmp)

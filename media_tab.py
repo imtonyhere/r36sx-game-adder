@@ -20,6 +20,7 @@ KIND_NAMES = {'video': 'Video', 'book': 'Book', 'text': 'Text book', 'music': 'M
               'skip': 'Not media'}
 BOOK_KINDS = {'Book (novel)': 'book', 'Manga': 'manga', 'Manhwa / webtoon': 'manhwa'}
 FAT32_MAX = 4 * 1024 ** 3 - 1
+DURATIONS = {}  # (path, size, time) -> seconds, for songs already on the card
 LOGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
 
 
@@ -113,10 +114,18 @@ class MediaTab(ttk.Frame):
         self.side = ttk.Frame(mid, style='Panel.TFrame', padding=14, width=320)
         self.side.pack(side='right', fill='y', padx=(12, 0))
         self.side.pack_propagate(False)
+        self.scroll = ttk.Scrollbar(mid, orient='vertical', command=self.tree.yview, style='List.Vertical.TScrollbar')
+        self.tree.configure(yscrollcommand=self.scroll.set)
+        self.scroll.pack(side='right', fill='y')
         self.tree.pack(side='left', fill='both', expand=True)
 
-        bottom = ttk.Frame(self, padding=(16, 8, 16, 14))
-        bottom.pack(fill='x')
+        hints = ttk.Frame(self, padding=(16, 0))
+        hints.pack(side='bottom', fill='x', before=mid)
+        self.pos = ttk.Label(hints, text='', style='Muted.TLabel')
+        self.pos.pack(side='left')
+        ttk.Label(hints, text='Keys: Up/Down move   R remove', style='Muted.TLabel').pack(side='right')
+        bottom = ttk.Frame(self, padding=(16, 6, 16, 14))
+        bottom.pack(side='bottom', fill='x', before=hints)  # the bottom rows keep their room; the list shrinks
         self.summary = ttk.Label(bottom, text='', style='Muted.TLabel')
         self.summary.pack(side='left')
         self.go = ttk.Button(bottom, text='Add to media card', style='Go.TButton', command=self.add_to_card)
@@ -210,9 +219,14 @@ class MediaTab(ttk.Frame):
         return [self.items[int(i)] for i in self.tree.selection()]
 
     def remove_selected(self):
-        sel = set(map(id, self.selected()))
+        chosen = self.selected()
+        if not chosen:
+            return
+        at = min(self.items.index(i) for i in chosen)
+        sel = set(map(id, chosen))
         self.items = [i for i in self.items if id(i) not in sel]
-        self.refresh()
+        # the next line is selected, so R can be pressed again and again
+        self.refresh(keep={str(min(at, len(self.items) - 1))} if self.items else set(), show=True)
 
     def check(self):
         """Problems worked out again: on the card already, twice in the list, too big, missing tools."""
@@ -239,6 +253,17 @@ class MediaTab(ttk.Frame):
                 continue
             dest = os.path.normcase(media_path(root, it))
             there = os.path.exists(dest)
+            if it.kind == 'music' and not there:  # the same song filed under another language or genre
+                album, song = os.path.split(dest)
+                album = os.path.basename(album)
+                try:
+                    for lang in os.scandir(os.path.join(root, 'Music')):
+                        if lang.is_dir() and any(self._same_song(it, os.path.join(g.path, album, song))
+                                                 for g in os.scandir(lang.path) if g.is_dir()):
+                            there = True
+                            break
+                except OSError:
+                    pass
             if it.kind == 'book' and there:
                 try:
                     if not os.path.exists(os.path.join(dest, 'book.json')) and os.listdir(dest):
@@ -254,6 +279,25 @@ class MediaTab(ttk.Frame):
             else:
                 seen[dest] = it
 
+    @staticmethod
+    def _same_song(it, path):
+        """A song of that name in that album elsewhere on the card, and the same song: same length."""
+        if not os.path.isfile(path):
+            return False
+        try:
+            st = os.stat(path)
+            if st.st_size == os.path.getsize(it.source):
+                return True
+        except OSError:
+            return False
+        key = (path, st.st_size, st.st_mtime)  # probed once, not at every key press
+        if key not in DURATIONS:
+            try:
+                DURATIONS[key] = float(mc.probe(path).get('format', {}).get('duration') or 0)
+            except Exception:  # noqa: BLE001
+                DURATIONS[key] = -1
+        return abs(DURATIONS[key] - it.duration) < 1.5
+
     def what(self, it):
         if it.problem:
             return it.problem
@@ -265,15 +309,18 @@ class MediaTab(ttk.Frame):
         if it.kind == 'book':
             return f'{it.pages} pages -> pictures ({it.book_kind})'
         if it.kind == 'music':
-            return 'converted to MP3 192k' if it.convert else 'copied as it is'
+            how = 'converted to MP3 192k' if it.convert else \
+                'copied, tags updated' if mc.needs_retag(it) else 'copied as it is'
+            return f'{it.language} / {it.genre}: {how}'
         if it.kind == 'background':
             return f'640x480 ({it.fit})'
         return 'copied as it is'
 
-    def refresh(self, keep=None, rows_only=False):
+    def refresh(self, keep=None, rows_only=False, show=False):
         """rows_only: the list itself did not change, so rows are updated in place (the selection, and the
         side panel being typed in, stay as they are)."""
         keep = keep if keep is not None else set(self.tree.selection())
+        top = self.tree.yview()[0]
         self.check()
         rows_only = rows_only and len(self.tree.get_children()) == len(self.items)
         if not rows_only:
@@ -297,9 +344,14 @@ class MediaTab(ttk.Frame):
                     games_need += size
                 else:
                     media_need += size
-        sel = [k for k in keep if self.tree.exists(k)]
+        sel = sorted((k for k in keep if self.tree.exists(k)), key=int)
         if sel and not rows_only:
             self.tree.selection_set(sel)
+            self.tree.focus(sel[0])
+        if not rows_only:
+            self.tree.yview_moveto(top)
+            if show and sel:
+                self.tree.see(sel[0])
         text = f'{len(self.items)} in the list, {ready} ready'
         if ready:
             text += f'  ·  about {human(media_need)} for the media card'
@@ -315,6 +367,7 @@ class MediaTab(ttk.Frame):
         if not self.busy:
             self.summary.config(text=text)
         self.go.config(state='normal' if ready and not self.busy else 'disabled')
+        self.show_position()
 
     # ---- the side panel ----
     def clear_side(self):
@@ -338,16 +391,31 @@ class MediaTab(ttk.Frame):
         v.trace_add('write', lambda *a: self.edited(key, attr or key))
         return e
 
-    def choice(self, key, text, values, value, attr=None):
+    def choice(self, key, text, values, value, attr=None, typed=False):
+        """A list to pick from; typed=True also lets the person type their own (a new genre, say)."""
         self.label(text)
         v = tk.StringVar(value=value)
-        c = ttk.Combobox(self.side, textvariable=v, values=values, state='readonly')
+        c = ttk.Combobox(self.side, textvariable=v, values=values, state='normal' if typed else 'readonly')
         c.pack(fill='x')
         self.vars[key] = v
         v.trace_add('write', lambda *a: self.edited(key, attr or key))
         return c
 
+    def show_position(self):
+        rows = self.tree.get_children()
+        sel = self.tree.selection()
+        if not rows:
+            text = ''
+        elif len(sel) == 1:
+            text = f'{rows.index(sel[0]) + 1} of {len(rows)}'
+        elif sel:
+            text = f'{len(sel)} picked of {len(rows)}'
+        else:
+            text = f'{len(rows)} in the list'
+        self.pos.config(text=text)
+
     def show_selected(self):
+        self.show_position()
         self.loading = True
         self.clear_side()
         if self.busy:
@@ -382,7 +450,15 @@ class MediaTab(ttk.Frame):
         elif it.kind == 'music':
             self.label(('Converted to MP3 192k, tags kept' if it.convert else 'Copied as it is') +
                        f'\n{it.tags.get("artist", "")} {"-" if it.tags.get("album") else ""} {it.tags.get("album", "")}')
-            self.field('album_dir', 'Folder on the card (Music\\...)', it.album_dir)
+            known = {i.language for i in self.items if i.kind == 'music'}
+            self.choice('language', 'Language', sorted(set(mc.MUSIC_LANGUAGES) | known | {mc.OTHER}), it.language,
+                        typed=True)
+            known = {i.genre for i in self.items if i.kind == 'music'}
+            self.choice('genre', 'Genre', sorted(set(mc.MUSIC_GENRES) | known | {mc.OTHER}), it.genre, typed=True)
+            self.field('album_dir', 'Album folder', it.album_dir)
+            self.label('Goes to Music \\ language \\ genre \\ album. Pick several songs (Ctrl or Shift) to set '
+                       'them all at once. The song\'s own tags get the same genre, and the language too (not for M4A, AAC '
+                       'or WAV files, which have no language tag).')
         elif it.kind == 'background':
             self.choice('fit', 'Shape', ['fill (crop to the screen)', 'fit (black bars)'],
                         'fill (crop to the screen)' if it.fit == 'fill' else 'fit (black bars)')
@@ -486,7 +562,11 @@ class MediaTab(ttk.Frame):
                 value = raw.strip()
         except (ValueError, KeyError):
             return
-        if key in ('series', 'title', 'folder', 'album_dir') and not value:
+        if key in ('language', 'genre'):
+            value = ' '.join(value.split())
+            if value.islower():
+                value = value.title()
+        if key in ('series', 'title', 'folder', 'album_dir', 'language', 'genre') and not value:
             return
         lang, title, pos = '', '', 0
         if key == 'subs' and value >= 0 and items:
@@ -698,6 +778,13 @@ class MediaTab(ttk.Frame):
             if it.convert:
                 src = os.path.join(work, 'song.mp3')
                 mc.run_music(it, src, self.stop)
+            elif mc.needs_retag(it):
+                tagged = os.path.join(work, 'song' + os.path.splitext(it.source)[1].lower())
+                try:
+                    mc.run_retag(it, tagged, self.stop)
+                    src = tagged
+                except mc.ConvertError:
+                    notes.append('the new language/genre tags could not be written; copied with its own tags')
             main = [(src, dest)]
         elif it.kind == 'background':
             tmp = os.path.join(work, 'back.jpg')

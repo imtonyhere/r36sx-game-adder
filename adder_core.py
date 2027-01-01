@@ -239,15 +239,82 @@ def classify(path, name=None):
     return g
 
 
-def picture_beside(path, stem):
-    """A picture with the same name next to the game, used as its cover."""
+# Folders that game packs keep their covers in, next to the games (checked after the game's own folder).
+COVER_FOLDERS = ('images', 'imgs', 'covers', 'cover', 'boxart', 'box art', 'boxarts', 'named_boxarts',
+                 os.path.join('media', 'images'), os.path.join('media', 'covers'), os.path.join('media', 'box2dfront'),
+                 os.path.join('media', 'boxart'), 'downloaded_images')
+# How those packs name a cover: "Contra.png", or EmulationStation's "Contra-image.png" / "Contra-boxart.png".
+COVER_ENDINGS = ('', '-image', '-boxart', '-cover', '-thumb')
+
+
+def _listing(d, cache):
+    """{lower-case name: name on disk} for one folder, read once per gather (a dict passed in as cache)."""
+    if d not in cache:
+        try:
+            cache[d] = {n.lower(): n for n in os.listdir(d)}
+        except OSError:
+            cache[d] = {}
+    return cache[d]
+
+
+def _real_folder(folder, where, cache):
+    """folder/where with each part spelled as it is on disk (IMAGES, not images), or '' if missing."""
+    d = folder
+    for part in [p for p in where.split(os.sep) if p]:
+        real = _listing(d, cache).get(part)
+        if not real or not os.path.isdir(os.path.join(d, real)):
+            return ''
+        d = os.path.join(d, real)
+    return d
+
+
+def cover_names(stem):
+    """The names a cover may have for this game: the full name first; "Celeste" for "Celeste.p8" only
+    when the ending is a real file type (never "Super Mario Bros" for "Super Mario Bros. 3")."""
+    names = [stem]
+    base, dot, tail = stem.rpartition('.')
+    if dot and base and ('.' + tail.lower()) in (set(EXTENSIONS) | {'.p8', '.tic'}):
+        names.append(base)
+    return names
+
+
+def good_picture(p):
+    """A real, readable picture within the size limit (an empty or broken file is not a cover)."""
+    try:
+        if not 0 < os.path.getsize(p) <= MAX_PICTURE:
+            return False
+        with Image.open(p) as im:
+            im.verify()
+        return True
+    except Exception:
+        return False
+
+
+def picture_beside(path, *stems, cache=None):
+    """A picture that came with the game, used as its cover: same name next to it, or in a covers
+    folder beside it (IMAGES, covers, boxart, media/images...). Names are tried in order: every place
+    for the first name before the next name, so the game's own name always wins."""
+    cache = {} if cache is None else cache
     folder = os.path.dirname(path)
-    for ext in PICTURES:
-        for cand in (stem + ext, stem.rsplit('.', 1)[0] + ext):
-            p = os.path.join(folder, cand)
-            if (os.path.isfile(p) and os.path.normcase(p) != os.path.normcase(path)
-                    and os.path.getsize(p) <= MAX_PICTURE):
-                return p
+    names = []
+    for stem in stems:
+        for n in cover_names(stem):
+            if n and n not in names:
+                names.append(n)
+    key = ('places', folder)
+    if key not in cache:  # the covers folders beside this folder, found once per folder
+        cache[key] = [d for d in [folder] + [_real_folder(folder, w, cache) for w in COVER_FOLDERS] if d]
+    places = cache[key]
+    for name in names:
+        for d in places:
+            files = _listing(d, cache)
+            for end in COVER_ENDINGS:
+                for ext in PICTURES:
+                    real = files.get((name + end + ext).lower())
+                    if real:
+                        p = os.path.join(d, real)
+                        if os.path.normcase(p) != os.path.normcase(path) and os.path.isfile(p) and good_picture(p):
+                            return p
     return ''
 
 
@@ -266,7 +333,7 @@ def _extract(z, info, folder, name):
     return target
 
 
-def unpack_zip(zpath, workdir):
+def unpack_zip(zpath, workdir, cache=None):
     """Games inside a .zip, each unpacked to its own fresh folder. A picture in the zip with the
     same name is its cover. A bad entry becomes a red line; the others still come through."""
     zname = os.path.basename(zpath)
@@ -306,15 +373,34 @@ def unpack_zip(zpath, workdir):
         g = classify(target, base)
         g.origin = zname
         if not g.problem:
-            for ext in PICTURES:
-                pic = pictures.get((g.stem + ext).lower())
-                if pic:
-                    try:
-                        g.cover = _extract(z, pic, folder, 'cover' + ext)
-                    except Exception:
-                        pass  # no cover then: the name tile is used
+            found = False
+            for name in cover_names(g.stem):
+                for end in COVER_ENDINGS:
+                    for ext in PICTURES:
+                        pic = pictures.get((name + end + ext).lower())
+                        if not pic:
+                            continue
+                        try:
+                            p = _extract(z, pic, folder, 'cover' + ext)
+                            if good_picture(p):
+                                g.cover, g.cover_from, found = p, 'pack', True
+                        except Exception:
+                            pass  # no cover then: the name tile is used
+                        break
+                    if found:
+                        break
+                if found:
                     break
         games.append(g)
+    # a cover next to the .zip, or in a covers folder beside it: the game's own name first; the zip's
+    # name only when the zip holds one game (else every game in it would get the same picture)
+    real = [g for g in games if not g.problem]
+    for g in real:
+        if not g.cover:
+            names = (g.stem, os.path.splitext(zname)[0]) if len(real) == 1 else (g.stem,)
+            g.cover = picture_beside(zpath, *names, cache=cache)
+            if g.cover:
+                g.cover_from = 'pack'
     if not games and not problems:
         problems.append(Game(source=zpath, name=zname,
                              problem='no console game inside this .zip (arcade sets are not supported here)'))
@@ -331,18 +417,21 @@ def gather(paths, workdir):
         else:
             files.append(p)
     games = []
+    cache = {}  # folder listings, read once for the whole gather (thousands of games stay fast)
     for f in files:
         kind = file_type(os.path.basename(f))
         try:
             if kind == '.zip':
-                found, bad = unpack_zip(f, workdir)
+                found, bad = unpack_zip(f, workdir, cache)
                 games += found + bad
             elif kind in PICTURES:
                 continue  # a cover, picked up beside its game
             else:
                 g = classify(f)
                 if not g.problem and not g.cover:
-                    g.cover = picture_beside(f, g.stem)
+                    g.cover = picture_beside(f, g.stem, cache=cache)
+                    if g.cover:
+                        g.cover_from = 'pack'
                 games.append(g)
         except Exception:  # one odd file must not lose the rest of the list
             games.append(Game(source=f, name=os.path.basename(f), problem='could not be read'))

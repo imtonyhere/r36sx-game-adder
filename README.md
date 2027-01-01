@@ -1,4 +1,4 @@
-# R36SX Game Adder
+# R36SX Console Game and Media Adder
 
 A small Windows tool that puts games on an R36SX handheld's SD card in the right folders, with covers,
 and checks every copy. It works offline; with **Find covers online** ticked it also finds covers on the internet.
@@ -8,7 +8,7 @@ A second tab, **Media**, converts your own videos, books, music and pictures for
 second card (the media card). See [Media tab](#media-tab) below.
 
 <p align="center">
-  <img src="docs/game-adder.png" width="85%" alt="Game Adder window: a list of games with their console, cover and what will happen">
+  <img src="docs/game-adder.png" width="85%" alt="Console Game and Media Adder window: a list of games with their console, cover and what will happen">
 </p>
 
 It is made for cards that run [FrogUI](https://github.com/tzubertowski/FrogUI) with the
@@ -19,7 +19,9 @@ It is made for cards that run [FrogUI](https://github.com/tzubertowski/FrogUI) w
 - **Knows the console** from the file type (`.gb`, `.gbc`, `.gba`, `.nes`, `.sfc`, `.md`, `.sms`, `.gg`, `.pce`, `.p8`/`.p8.png`,
   `.tic` and more, 22 consoles in all). It copies each game to that console's folder.
 - **Asks when it can't tell:** `.bin` can be Mega Drive or Atari 2600, so you pick the console.
-- **Covers:** a picture with the same name as the game, next to it or in the same `.zip`, becomes its cover, shrunk to fit 250 px.
+- **Covers that come with the game** are used by themselves, shrunk to fit 250 px: a picture with the game's name (or the
+  `.zip`'s name, for a `.zip` with one game) next to it, inside the same `.zip`, or in a covers folder beside it
+  (`IMAGES`, `covers`, `boxart`, `media\images`...). EmulationStation names such as `Contra-image.png` work too.
   Otherwise you can pick any picture, or let it make a VANTA-style name tile.
 - **Finds covers online** (optional, on by default; untick **Find covers online** to stay offline):
   - Automatic: first a box-art scan from [libretro-thumbnails](https://github.com/libretro-thumbnails),
@@ -54,6 +56,8 @@ For your own files only: it never downloads media. It writes the layout in [docs
   - **manhwa / webtoon:** one strip 400 wide, cut between panels. For web pages printed to PDF, the stored artwork is joined and the printed headers are left out.
   - The kind is guessed from the folder name. EPUB and TXT are copied as they are.
 - **Music:** MP3/FLAC/OGG/OPUS/WAV/M4A are copied as they are; other formats become MP3 192k with the tags kept. Each album gets a `cover.jpg`.
+  - Songs are sorted into `Music\<Language>\<Genre>\<Album>\`. The language comes from the song's tag, else its letters (Tamil, Hindi, Korean, Japanese...), else a folder name like "Tamil songs"; the genre from the tag or a folder name; unknown is "Other".
+  - Both can be changed in the side panel, for several songs at once. The same language and genre are written into the song's own tags without re-encoding (M4A, AAC and WAV: genre only).
 - **Backgrounds:** pictures become 640x480 JPG in the games card's `frogui\wallpapers\`.
 - **Before copying:** it shows the estimated size and the card's free space, and checks the real size again before each copy.
 - **While copying:** each item goes on all or nothing; a failed copy is cleaned up. Every file is read back, and nothing already on a card is replaced.
@@ -73,7 +77,7 @@ It needs **FFmpeg** for videos and music. Download a Windows build, for example 
 ## Use
 
 1. Put the console's card in the PC.
-2. Double-click **Start Game Adder.bat** (or run `pythonw "Game Adder.pyw"`). The top line shows the card it found and its
+2. Double-click **Start Console Game and Media Adder.bat** (or run `pythonw "Game Adder.pyw"`). The top line shows the card it found and its
    free space. **Choose card folder...** lets you point at it yourself.
 3. Press **+ Add game files...** or **+ Add a folder...**. Plain game files and `.zip` files both work.
 4. Check the list:
@@ -82,6 +86,17 @@ It needs **FFmpeg** for videos and music. Download a Windows build, for example 
    - **Red lines** are skipped, and the reason is shown.
 5. Press **Add to card** and confirm. A log of every file written is kept in `logs\`.
 6. Eject the card safely in Windows before taking it out.
+
+Long lists have a scroll bar, and the line under the list says where you are ("41 of 150"). Keys (not while typing in a box):
+
+| Key | What it does |
+| --- | --- |
+| Up / Down | Move through the list |
+| R | Remove the picked line from the list (never from the card) and go to the next one |
+| P | Change the picture (Change cover window; a picture from the PC when online covers are off) |
+| N | Use the name tile |
+
+The Media tab has Up / Down and R too.
 
 ## Tests
 
@@ -107,7 +122,7 @@ python test_media.py
 python test_media_tab.py
 ```
 
-`test_media.py` runs 295 checks:
+`test_media.py` runs 337 checks:
 - episode and title parsing
 - sizes and card paths
 - `series.json` / `book.json`
@@ -115,7 +130,15 @@ python test_media_tab.py
 - the webtoon joining
 - refusal of crafted files that try to open other files
 
-`test_media_tab.py` drives the window on pretend cards in a temporary folder. It covers adding, duplicates, typing in the side panel, a copy that fails half-way, and subtitle choice across episodes.
+- music sorting by language and genre, and the tags written back without re-encoding
+
+`test_media_tab.py` drives the window on pretend cards in a temporary folder. It covers adding, duplicates, typing in the side panel, a copy that fails half-way, subtitle choice across episodes, and setting a song's language and genre.
+
+`test_keys.py` opens the window briefly and checks the keys, the scroll bar, the position line, and covers that come with games (beside them, in a `.zip`, in an `IMAGES` folder, wrong-name and broken pictures, 2000 games in one folder):
+
+```sh
+python test_keys.py
+```
 
 ## Files
 
@@ -126,9 +149,9 @@ python test_media_tab.py
 | `Game Adder.pyw` | The window (Tkinter). |
 | `media_core.py` | The Media tab's logic: file types, name parsing, FFmpeg and PDF work. No window. |
 | `media_tab.py` | The Media tab (Tkinter). |
-| `test_adder.py`, `test_media.py`, `test_media_tab.py` | The checks. |
+| `test_adder.py`, `test_media.py`, `test_media_tab.py`, `test_keys.py` | The checks. |
 | `docs/media-card-format.md` | The media card layout the Media tab writes. |
-| `Start Game Adder.bat` | Opens the window without a console. |
+| `Start Console Game and Media Adder.bat` | Opens the window without a console. |
 
 ## Please use legal games and media
 

@@ -99,13 +99,23 @@ try:
     tab.vars['intro_len'].set('20')
     ok(tab.series['Cool Show']['intro'] == (10, 20), 'intro typed as m:ss')
 
+    # music: set language and genre in the side panel (typed, not from the list)
+    song = next(i for i in tab.items if i.kind == 'music')
+    ok((song.language, song.genre) == ('Other', 'Other'), f'unknown song: {song.language} {song.genre}')
+    tab.tree.selection_set([str(tab.items.index(song))])
+    app.update()
+    tab.show_selected()
+    tab.vars['language'].set('tamil')
+    tab.vars['genre'].set('Kuthu')
+    ok(mc.destination(song) == 'Music\\Tamil\\Kuthu\\Test Album\\tone.mp3', f'music path {mc.destination(song)}')
+
     # add everything
     tab.add_to_card()
     wait(lambda: not tab.busy, 600)
     ok(tab.items == [], 'all added and taken off the list')
     want = ['GAMES/frogui/wallpapers/sky.jpg', 'MEDIA/READ-ME-MEDIA-CARD.txt',
             'MEDIA/Books/Manga/Test Manga Vol 2/book.json', 'MEDIA/Books/Manga/Test Manga Vol 2/cover.jpg',
-            'MEDIA/Books/Manga/Test Manga Vol 2/0004.png', 'MEDIA/Music/Test Album/tone.mp3',
+            'MEDIA/Books/Manga/Test Manga Vol 2/0004.png', 'MEDIA/Music/Tamil/Kuthu/Test Album/tone.mp3',
             'MEDIA/Videos/Cool Show/series.json', 'MEDIA/Videos/Cool Show/cover.jpg',
             'MEDIA/Videos/Cool Show/Season 1/S01E02 - Episode 02.mp4',
             'MEDIA/Videos/Cool Show/Season 1/S01E02 - Episode 02.jpg']
@@ -114,6 +124,8 @@ try:
     import json
     sj = json.load(open(os.path.join(media, 'Videos', 'Cool Show', 'series.json'), encoding='utf-8'))
     ok(sj['intro'] == {'start': 10, 'length': 20} and sj['kind'] == 'series', 'series.json intro')
+    t = mc._tags(mc.probe(os.path.join(media, 'Music', 'Tamil', 'Kuthu', 'Test Album', 'tone.mp3'))['format'])
+    ok(t.get('genre') == 'Kuthu' and t.get('language') == 'Tamil', f'song tags on the card {t}')
     ok(not any(n.endswith('.adding') for _, _, fs in os.walk(root) for n in fs), 'no temp files left')
 
     # adding again: everything is already there
