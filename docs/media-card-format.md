@@ -10,9 +10,9 @@ everything is prepared on the PC by the Media tab of the Console Game and Media 
   Music\Playlists\*.m3u                    playlists made on the PC (relative paths)
   Videos\<Folder>\<video>.mp4              + <video>.jpg poster, optional <video>.txt description
   Videos\<Series>\Season N\SxxEyy - Title.mp4   series (anime): + series.json, cover.jpg (key art)
-  Books\Books\<Title>\                      page pictures (see Books)
-  Books\Manga\<Title Vol N>\
-  Books\Manhwa\<Title>\Episode NN\
+  Books\Books\<Title>\                      page pictures + cover.jpg, book.json (see Books)
+  Books\Manga\<Series>\Volume NN\           (or Chapter NNNN) ; cover.jpg, book.json in <Series>\
+  Books\Manhwa\<Series>\Chapter NNNN\       ; cover.jpg, book.json in <Series>\
   Books\<Title>.epub / .txt                 text books, read as text (reflowed)
   READ-ME-MEDIA-CARD.txt
 ```
@@ -53,21 +53,27 @@ setting reads that folder), as 640x480 JPG/PNG.
   written to the games card `frogui\wallpapers\`.
 
 ## Books
-Prepared on the PC as page pictures, so the console only shows images (fast, works for any PDF and any script,
-including Tamil). One folder per book with `book.json` + `cover.jpg` + pages.
-- `book.json`:
+For the console's sideways reader (the console held sideways: 480 wide x 640 tall). Prepared on the PC as page pictures, so the console only shows images (fast, works for any PDF and any
+script, including Tamil). Every book picture is 480 wide.
+- **book** (novels and picture books from PDF): each page rendered at width 1280, white margins trimmed, then
+  resized to width 480, height as it comes; PNG 8-bit grey when the page has no colour, else JPG quality 85.
+- **manga**: each page at width 480, height as it comes (about 680); greyscale PNG, or JPG 85 if colour;
+  `direction` "rtl" by default (the user can switch to "ltr"). Double-page spreads (width > height) split into two
+  pages in reading order.
+- **manhwa / webtoon**: the chapter's long strip at width 480, cut into pieces about 1200 px tall at the white
+  gaps between panels where possible (a plain cut if no gap is within 200 px), no overlap; JPG quality 85.
+- Folders: `Books\Manhwa\<Series>\Chapter 0012\` (`0012.5`, `0000.1`, `0000`),
+  `Books\Manga\<Series>\Volume 02\` (or `Chapter NNNN` when the name is by chapter),
+  `Books\Books\<Title>\`. Names keep letters of any script, digits, spaces, `-`, `.` and `'`.
+- Pages and pieces: `0001`, `0002`... in reading order. One page or piece is at most 1600 px tall and about
+  400 KB (a JPG is saved at a lower quality, down to 60, to fit). At most 999 in one folder.
+- `cover.jpg`: 200x280 from the first page, in the series folder (manga, manhwa) or the book folder.
+- `book.json`, one per series or book (`chapters` = chapter or volume folders in the series; 1 for a book):
   ```json
   {"title": "...", "author": "...", "kind": "book|manga|manhwa", "direction": "ltr|rtl",
-   "pages": 612, "page_size": [640, 0], "source": "ponniyin-selvan.pdf"}
+   "width": 480, "chapters": 24, "source": "Page Printer"}
   ```
-- **book** (novels from PDF): each page rendered to width 640 after trimming the white margins, height as it
-  comes (the console scrolls), PNG 8-bit grey when the page has no colour, else JPG quality 85. Files `0001.png`...
-- **manga**: each page fitted to height 480 (about 336 wide), greyscale PNG; `direction` "rtl" by default (the
-  user can switch to "ltr"). Double-page spreads (width > height) split into two pages in reading order.
-- **manhwa / webtoon**: the episode's long strip at width 400, cut into pieces about 1200 px tall at the white
-  gaps between panels where possible (never through a panel if a gap is within 200 px); JPG quality 85;
-  one folder per episode, `Episode NN`.
-- `cover.jpg`: 200x280 from the first page.
+  `source` is "Page Printer" for its files (`<Series> - Chapter <number>.pdf`), else the PDF's file name.
 - EPUB and TXT: copied as they are (the console reflows the text).
 
 ## Limits

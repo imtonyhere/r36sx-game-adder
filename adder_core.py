@@ -30,6 +30,7 @@ def find_fennel():
 
 COVER_MAX = 250
 MAX_GAME = 64 * 1024 * 1024  # bigger is not a game for these consoles
+MAX_DISC = 1024 * 1024 * 1024  # a PlayStation disc (CD, at most about 800 MB)
 
 # Console name, card folders to use (first one that exists wins; else the first), label on covers.
 CONSOLES = {
@@ -55,7 +56,15 @@ CONSOLES = {
     'arduboy': ('Arduboy', ['arduboy'], 'ARDUBOY'),
     'chip8':   ('CHIP-8', ['chip8'], 'CHIP-8'),
     'lowresnx': ('LowRes NX', ['lowres-nx'], 'LOWRES NX'),
+    'psx':     ('PlayStation', ['ps1r', 'ps1'], 'PLAYSTATION'),  # ps1r = PCSX ReARMed on the card
+    'arcade':  ('Arcade', ['arcade'], 'ARCADE'),  # a whole arcade board in one .zip, added as it is
+    'm2k':     ('Arcade - MAME 2000', ['m2k'], 'ARCADE'),
+    'cps1':    ('Arcade - Capcom CPS-1', ['cps1'], 'CPS-1'),
+    'cps2':    ('Arcade - Capcom CPS-2', ['cps2'], 'CPS-2'),
+    'cps3':    ('Arcade - Capcom CPS-3', ['cps3'], 'CPS-3'),
+    'neogeo':  ('Arcade - Neo Geo', ['neogeo'], 'NEO GEO'),
 }
+ARCADE_KINDS = ('arcade', 'm2k', 'cps1', 'cps2', 'cps3', 'neogeo')  # one family: checked together on the card
 
 EXTENSIONS = {
     '.gb': 'gb', '.gbc': 'gb', '.gba': 'gba', '.nes': 'nes', '.unf': 'nes', '.fds': 'fds',
@@ -64,7 +73,12 @@ EXTENSIONS = {
     '.a26': 'a26', '.a78': 'a78', '.ngp': 'ngpc', '.ngc': 'ngpc', '.ws': 'wswan', '.wsc': 'wswan',
     '.vb': 'vb', '.col': 'col', '.min': 'pokem', '.p8': 'pico8', '.tic': 'tic80',
     '.jar': 'j2me', '.arduboy': 'arduboy', '.hex': 'arduboy', '.ch8': 'chip8', '.nx': 'lowresnx',
+    '.pbp': 'psx', '.chd': 'psx', '.iso': 'psx', '.img': 'psx', '.cue': 'psx', '.m3u': 'psx',
 }
+# PlayStation discs. A .cue (and a .m3u for several discs) is a short list of the files that make the disc:
+# those files go to the card with it.
+DISC_KINDS = {'.pbp', '.chd', '.iso', '.img', '.cue', '.m3u'}
+LIST_KINDS = {'.cue', '.m3u'}
 # One file type, several consoles: the person chooses; the first is the guess.
 AMBIGUOUS = {'.bin': ['md', 'a26']}
 
@@ -76,15 +90,13 @@ REFUSED = {
     '.bps': 'a patch for another game: patched games are not added',
     '.ups': 'a patch for another game: patched games are not added',
     '.xdelta': 'a patch for another game: patched games are not added',
+    '.fba': 'a game packed for the factory system only: FrogUI cannot run this format',
     '.7z': 'a 7-Zip archive: unpack it first, then add the game inside',
     '.rar': 'a RAR archive: unpack it first, then add the game inside',
-    '.iso': 'a disc image: this console is not set up for disc games here',
-    '.cue': 'a disc image: this console is not set up for disc games here',
-    '.chd': 'a disc image: this console is not set up for disc games here',
 }
 PICTURES = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif'}
 MAX_PICTURE = 30 * 1024 * 1024
-TEXT_ROMS = {'.p8'}  # carts that are plain text; every other game file is binary
+TEXT_ROMS = {'.p8', '.cue', '.m3u'}  # plain text; every other game file is binary
 DOC_NAMES = re.compile(r'^(readme|read me|license|licence|changelog|changes|history|notes?|manual|install)\b', re.I)
 BAD_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
@@ -101,6 +113,9 @@ class Game:
     fennel: bool = False     # a TIC-80 cart written in Fennel: converted to Lua
     origin: str = ''         # the .zip it came from, if any
     cover_from: str = ''     # 'searching', 'online', 'none' (nothing found online), 'pc'
+    came_with: str = ''      # the picture that came with the game (even a screenshot), to go back to
+    parts: list = field(default_factory=list)  # files that go with it (a .cue's .bin tracks), full paths
+    full_title: str = ''     # a longer name than the file's (an arcade set's "1942 (Revision B)")
 
     @property
     def stem(self):
@@ -109,6 +124,8 @@ class Game:
 
     @property
     def title(self):
+        if self.full_title:
+            return re.sub(r'\s*[\(\[][^\)\]]*[\)\]]', '', self.full_title).strip() or self.full_title
         t = re.sub(r'\.p8$', '', self.stem).replace('_', ' ')
         return re.sub(r'\s*[\(\[][^\)\]]*[\)\]]', '', t).strip() or t.strip()
 
@@ -145,8 +162,10 @@ def target_folder(card, console):
 
 
 def on_card(card, game):
-    """The card path if this game's file name is already in any folder of its console."""
-    for folder in CONSOLES[game.console][1]:
+    """The card path if this game's file name is already in any folder of its console (for an arcade
+    set: in any arcade folder, since the same set may sit under CPS-2 or Arcade)."""
+    kinds = ARCADE_KINDS if game.console in ARCADE_KINDS else (game.console,)
+    for folder in [f for k in kinds for f in CONSOLES[k][1]]:
         p = os.path.join(card, 'roms', folder, game.name)
         if os.path.exists(p):  # Windows and the card's FAT32 ignore upper/lower case
             return p
@@ -206,6 +225,79 @@ def looks_like_text(path):
         return False
 
 
+TRACK_KINDS = {'.bin', '.img', '.iso', '.wav', '.ogg', '.flac'}  # what a .cue may list
+M3U_KINDS = {'.cue', '.chd', '.pbp', '.iso', '.img', '.bin'}  # what a .m3u of discs may list
+
+
+def _listed_names(path):
+    """The names a .cue or .m3u lists, as written (no checks). Reads UTF-8 (with or without the
+    marker some editors put first), else the older Windows encoding."""
+    try:
+        raw = open(path, 'rb').read(256 * 1024)
+    except OSError:
+        raise ValueError('could not be read') from None
+    try:
+        text = raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        text = raw.decode('cp1252', 'replace')
+    if file_type(path) == '.cue':
+        return [a or b for a, b in re.findall(r'^\s*FILE\s+(?:"([^"]+)"|(\S+))', text, re.I | re.M)]
+    return [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith('#')]
+
+
+def listed_paths(path):
+    """Full paths of what a .cue or .m3u lists, even when the list is broken (so its pieces are never
+    offered as games of their own)."""
+    folder = os.path.dirname(os.path.abspath(path))
+    try:
+        names = _listed_names(path)
+    except ValueError:
+        return []
+    out = [os.path.abspath(os.path.join(folder, n.replace('\\', '/'))) for n in names]
+    for p in list(out):
+        if file_type(p) == '.cue' and os.path.isfile(p) and os.path.normcase(p) != os.path.normcase(path):
+            out += listed_paths_flat(p)
+    return out
+
+
+def listed_paths_flat(path):
+    folder = os.path.dirname(os.path.abspath(path))
+    try:
+        return [os.path.abspath(os.path.join(folder, n.replace('\\', '/'))) for n in _listed_names(path)]
+    except ValueError:
+        return []
+
+
+def disc_parts(path, depth=0):
+    """The files a .cue or .m3u lists (full paths, in the same folder), each once. A missing file, one
+    outside the folder, or one that is not part of a disc raises ValueError with a plain reason."""
+    folder = os.path.dirname(os.path.abspath(path))
+    kind = file_type(path)
+    names = _listed_names(path)
+    if not names:
+        raise ValueError('this list names no disc files')
+    allowed = TRACK_KINDS if kind == '.cue' else M3U_KINDS
+    out = []
+    for n in names:
+        n = n.replace('\\', '/')
+        full = os.path.abspath(os.path.join(folder, n))
+        base = os.path.basename(full)
+        if os.path.dirname(full) != folder or BAD_NAME.search(base):
+            raise ValueError(f'lists "{n}", which is not in the same folder')
+        if os.path.normcase(full) == os.path.normcase(os.path.abspath(path)):
+            raise ValueError('this list names itself')
+        if file_type(base) not in allowed:
+            raise ValueError(f'lists "{base}", which is not part of a game disc'
+                             + (' (a music playlist?)' if kind == '.m3u' else ''))
+        if not os.path.isfile(full):
+            raise ValueError(f'"{base}" is missing from the folder')
+        if full not in out:
+            out.append(full)
+        if file_type(full) == '.cue' and depth == 0:  # a .m3u of .cue discs: their tracks too
+            out += [p for p in disc_parts(full, 1) if p not in out]
+    return out
+
+
 def classify(path, name=None):
     """A Game for one file on the PC, with its console guessed and any problem found."""
     name = name or os.path.basename(path)
@@ -227,11 +319,26 @@ def classify(path, name=None):
         g.note = 'Check the console: this file type is used by more than one'
     else:
         g.problem = f'"{kind or name}" files are not a console game this card knows'
+    if kind == '.bin' and not g.problem and os.path.isfile(path) and os.path.getsize(path) > MAX_GAME:
+        g.console, g.choices = 'psx', []  # too big for a cartridge: a PlayStation disc without its .cue
+        g.note = 'A PlayStation disc without its .cue file: add the .cue if there is one'
     if g.console and not g.problem:
         if DOC_NAMES.match(name) or (kind not in TEXT_ROMS and kind != '.p8.png' and looks_like_text(path)):
             g.problem, g.console, g.choices = 'a text document, not a game', '', []
-        elif os.path.getsize(path) > MAX_GAME:
-            g.problem = 'too big for a game this console runs'
+        elif kind in LIST_KINDS:
+            try:
+                g.parts = disc_parts(path)
+            except ValueError as e:
+                g.problem = str(e)
+        if not g.problem:
+            if g.console == 'psx':  # each disc on its own (a .m3u lists several discs)
+                sizes = [os.path.getsize(path) + sum(os.path.getsize(p) for p in g.parts)] if kind == '.cue' else \
+                        [os.path.getsize(p) for p in [path] + g.parts]
+                too_big = max(sizes) > MAX_DISC
+            else:
+                too_big = os.path.getsize(path) > MAX_GAME
+            if too_big:
+                g.problem = 'too big for a game this console runs'
     if g.console == 'tic80' and not g.problem:
         g.fennel = is_fennel_cart(path)
         if g.fennel:
@@ -278,25 +385,54 @@ def cover_names(stem):
     return names
 
 
-def good_picture(p):
-    """A real, readable picture within the size limit (an empty or broken file is not a cover)."""
+# Screen sizes of the consoles (and of the factory packs' 320x240 pictures). A picture of exactly this
+# size is a screenshot (title screen or gameplay), not box art, so it is never used as a cover.
+SCREEN_SIZES = {(320, 240), (256, 224), (256, 240), (256, 239), (240, 160), (160, 144), (160, 152),
+                (256, 192), (240, 224), (224, 256), (224, 240), (320, 224), (384, 224), (304, 224), (512, 448),
+                (512, 224), (640, 480), (336, 240), (256, 232), (224, 144), (224, 288), (288, 224)}
+
+
+def is_screenshot(size):
+    """True for a picture that is a console screen grab: an exact screen size, or a small landscape picture
+    shaped like a TV screen. Box-art scans are bigger, and most are taller than wide."""
+    w, h = size
+    if (w, h) in SCREEN_SIZES or (h, w) in SCREEN_SIZES:
+        return True
+    for sw, sh in SCREEN_SIZES:  # a screen grab scaled up 2x, 3x, 4x (common for screenshots online)
+        for k in (2, 3, 4, 5):
+            if (w, h) in ((sw * k, sh * k), (sh * k, sw * k)):
+                return True
+    return w > h and max(w, h) <= 400 and 1.15 <= w / h <= 1.6
+
+
+def picture_size(p):
+    """(width, height) of a real, readable picture within the size limit, else None."""
     try:
         if not 0 < os.path.getsize(p) <= MAX_PICTURE:
-            return False
+            return None
         with Image.open(p) as im:
+            size = im.size
             im.verify()
-        return True
+        return size
     except Exception:
-        return False
+        return None
 
 
-def picture_beside(path, *stems, cache=None):
+def good_picture(p):
+    """A real, readable picture within the size limit that is a cover, not a screenshot
+    (an empty or broken file, or a screen grab, is not a cover)."""
+    size = picture_size(p)
+    return size is not None and not is_screenshot(size)
+
+
+def picture_beside(path, *stems, cache=None, shots=None):
     """A picture that came with the game, used as its cover: same name next to it, or in a covers
     folder beside it (IMAGES, covers, boxart, media/images...). Names are tried in order: every place
     for the first name before the next name, so the game's own name always wins."""
     cache = {} if cache is None else cache
     folder = os.path.dirname(path)
     names = []
+    # shots: a list that gets the first screenshot seen (kept so the person can still choose it)
     for stem in stems:
         for n in cover_names(stem):
             if n and n not in names:
@@ -313,8 +449,13 @@ def picture_beside(path, *stems, cache=None):
                     real = files.get((name + end + ext).lower())
                     if real:
                         p = os.path.join(d, real)
-                        if os.path.normcase(p) != os.path.normcase(path) and os.path.isfile(p) and good_picture(p):
+                        if os.path.normcase(p) == os.path.normcase(path) or not os.path.isfile(p):
+                            continue
+                        size = picture_size(p)
+                        if size and not is_screenshot(size):
                             return p
+                        if size and shots is not None and not shots:
+                            shots.append(p)
     return ''
 
 
@@ -327,10 +468,115 @@ def _extract(z, info, folder, name):
         copied = 0
         for block in iter(lambda: src.read(1 << 20), b''):
             copied += len(block)
-            if copied > MAX_GAME:
+            if copied > (MAX_DISC if file_type(name) in DISC_KINDS or file_type(name) == '.bin' else MAX_GAME):
                 raise ValueError('too big')
             dst.write(block)
     return target
+
+
+ARCADE_NAME = re.compile(r'^[a-z0-9_]{1,20}$', re.I)  # MAME's short set names: "1942", "sf2ce", "kof97"
+NOT_CHIPS = PICTURES | {'.txt', '.md', '.nfo', '.diz', '.pdf', '.htm', '.html', '.url', '.ini', '.cfg', '.dat', ''}
+
+
+ARCADE_FOLDERS = re.compile(r'^(mame|arcade|fba|fbneo|fbalpha|fb ?alpha|cps ?[123]?|neo ?geo|m2k)', re.I)
+# the card folder for sets that come from a folder of one board
+FOLDER_KIND = [(re.compile(r'^cps ?1', re.I), 'cps1'), (re.compile(r'^cps ?2', re.I), 'cps2'),
+               (re.compile(r'^cps ?3', re.I), 'cps3'), (re.compile(r'^neo ?geo', re.I), 'neogeo'),
+               (re.compile(r'^(m2k|mame ?2000|mame2k)', re.I), 'm2k')]
+# never in an arcade set: programs, other archives, discs, media, saves
+NOT_ARCADE = {'.exe', '.dll', '.zip', '.7z', '.rar', '.cue', '.mdf', '.mds', '.ecm', '.ccd', '.iso', '.chd', '.pbp',
+              '.m3u', '.wad', '.pak', '.sav', '.srm', '.state', '.mp3', '.wav', '.ogg', '.flac', '.mp4', '.mkv',
+              '.avi', '.apk', '.jar', '.json', '.xml', '.sfo', '.elf', '.so', '.py', '.sh', '.bat', '.js', '.lnk',
+              '.fba', '.db'}
+# outside a MAME folder, these also mean "a console game's extras" (symbols, maps, source code)
+EXTRAS = {'.sym', '.map', '.lua', '.c', '.h', '.s', '.asm', '.o', '.sub', '.inc', '.cfg', '.ini', '.dat', '.nfo'}
+CHIP_NAME = re.compile(r'^[\w\-]+\.(?:[a-z]?\d\w{0,3}|[a-z]{1,2}\d+)$', re.I)  # "dk3cj.7e", "prg0.u22", "253-p1.p1"
+
+
+def arcade_folder(folder):
+    """The zip sits in a MAME or arcade folder (or one level below one, like MAME\\A)."""
+    parts = [os.path.basename(folder.rstrip('\\/')), os.path.basename(os.path.dirname(folder.rstrip('\\/')))]
+    return any(ARCADE_FOLDERS.match(p) for p in parts if p)
+
+
+def arcade_kind(folder):
+    name = os.path.basename(folder.rstrip('\\/'))
+    return next((kind for rx, kind in FOLDER_KIND if rx.match(name)), 'arcade')
+
+
+def is_arcade_zip(zname, infos, folder='', listed=False):
+    """An arcade set: a short MAME-style name and chip files. In a MAME or arcade folder chips may be
+    called anything ("a", "tpa", "hr.c"); elsewhere the pack's FILELIST must name it, or it must hold
+    three or more chip-style names ("dk3cj.7e", "prg0.u22") and no console file, no extras (.sym, .lua,
+    LICENSE). Anything with a program, another archive, a disc, a save or music is never a set."""
+    stem, kind = os.path.splitext(zname)
+    if kind.lower() != '.zip' or not ARCADE_NAME.match(stem):
+        return False
+    strict = not arcade_folder(folder)
+    chips, named_chips, console = 0, 0, 0
+    for i in infos:
+        if i.is_dir():
+            continue
+        base = os.path.basename(i.filename.replace('\\', '/'))
+        if not base or base.startswith('.') or base.lower() in ('thumbs.db', 'desktop.ini'):
+            continue
+        k = file_type(base)
+        if k in NOT_ARCADE:
+            return False
+        if k in PICTURES or k in ('.txt', '.md', '.pdf', '.htm', '.html', '.url', '.diz'):
+            continue  # a picture or a note
+        if k in EXTENSIONS and k != '.bin' or k == '.p8.png' or k in REFUSED:
+            console += 1
+            continue
+        if strict and (k in EXTRAS or (k == '' and not re.search(r'\d', base))):
+            return False  # a console game's extras or papers (LICENSE, AUTHORS)
+        if strict and k == '.bin':
+            continue  # outside a MAME folder a .bin is a Mega Drive game, not evidence of a set
+        chips += 1
+        named_chips += bool(CHIP_NAME.match(base))
+    if not strict:
+        return chips >= 1 and console <= 1  # a chip can be called "b02_17.p8"
+    if console:
+        return False
+    return chips >= 1 if listed else named_chips >= 3
+
+
+def arcade_title(zpath, cache=None):
+    """The full name of an arcade set from the FILELIST.CSV next to it (game packs keep one), or ''."""
+    folder = os.path.dirname(os.path.abspath(zpath))
+    key = ('filelist', folder)
+    if cache is None or key not in cache:
+        names = {}
+        for f in (list(_listing(folder, cache).values()) if cache is not None else os.listdir(folder)):
+            if f.lower() == 'filelist.csv':
+                try:
+                    import csv  # noqa: PLC0415
+                    with open(os.path.join(folder, f), encoding='utf-8-sig', errors='replace', newline='') as fh:
+                        for row in csv.reader(fh):
+                            if len(row) >= 2 and row[0].strip():
+                                names.setdefault(os.path.splitext(row[0].strip())[0].lower(), row[1].strip())
+                except Exception:  # a broken list: the names are only a nicety
+                    names = {}
+        if cache is None:
+            return names.get(os.path.splitext(os.path.basename(zpath))[0].lower(), '')
+        cache[key] = names
+    return cache[key].get(os.path.splitext(os.path.basename(zpath))[0].lower(), '')
+
+
+def arcade_game(zpath, cache=None):
+    """An arcade set is added as it is: the whole .zip, named in small letters as MAME expects."""
+    zname = os.path.basename(zpath)
+    g = Game(source=zpath, name=zname.lower(), console=arcade_kind(os.path.dirname(os.path.abspath(zpath))))
+    g.full_title = arcade_title(zpath, cache)
+    if os.path.getsize(zpath) > MAX_DISC:
+        g.problem = 'too big for a game this console runs'
+        return g
+    shots = []
+    g.cover = picture_beside(zpath, os.path.splitext(zname)[0], cache=cache, shots=shots)
+    if g.cover:
+        g.cover_from = 'pack'
+    g.came_with = g.cover or (shots[0] if shots else '')
+    return g
 
 
 def unpack_zip(zpath, workdir, cache=None):
@@ -342,12 +588,26 @@ def unpack_zip(zpath, workdir, cache=None):
         infos = [i for i in z.infolist() if not i.is_dir()]
     except (zipfile.BadZipFile, OSError, ValueError, NotImplementedError):
         return [], [Game(source=zpath, name=zname, problem='this .zip could not be opened')]
+    if is_arcade_zip(zname, infos, os.path.dirname(os.path.abspath(zpath)), listed=bool(arcade_title(zpath, cache))):
+        g = arcade_game(zpath, cache)
+        return ([], [g]) if g.problem else ([g], [])
     pictures = {}
     for i in infos:
         base = os.path.basename(i.filename.replace('\\', '/'))
         if file_type(base) in PICTURES and i.file_size <= MAX_PICTURE:
             pictures.setdefault(base.lower(), i)
     games, problems = [], []
+    zip_listed = set()  # files a .cue or .m3u in the zip lists
+    for i in infos:
+        if file_type(i.filename) in LIST_KINDS and i.file_size <= 256 * 1024:
+            try:
+                raw = z.read(i)
+                text = raw.decode('utf-8-sig', 'replace')
+                for a, b in re.findall(r'^\s*FILE\s+(?:"([^"]+)"|(\S+))', text, re.I | re.M) or \
+                        [(ln.strip(), '') for ln in text.splitlines() if ln.strip() and not ln.startswith('#')]:
+                    zip_listed.add(os.path.basename((a or b).replace('\\', '/')).lower())
+            except Exception:
+                pass
     for info in infos:
         base = os.path.basename(info.filename.replace('\\', '/'))
         kind = file_type(base)
@@ -359,7 +619,13 @@ def unpack_zip(zpath, workdir, cache=None):
             problems.append(Game(source=zpath, name=base, origin=zname,
                                  problem='the file name has characters the card cannot store'))
             continue
-        if info.file_size > MAX_GAME:
+        if kind in LIST_KINDS:
+            problems.append(Game(source=zpath, name=base, origin=zname,
+                                 problem='a disc in several files: unpack the .zip first, then add the .cue'))
+            continue
+        if base.lower() in zip_listed:
+            continue  # a track of a .cue in this zip: the red line above covers it
+        if info.file_size > (MAX_DISC if kind in DISC_KINDS or kind == '.bin' else MAX_GAME):
             problems.append(Game(source=zpath, name=base, origin=zname,
                                  problem='too big for a game this console runs'))
             continue
@@ -382,8 +648,11 @@ def unpack_zip(zpath, workdir, cache=None):
                             continue
                         try:
                             p = _extract(z, pic, folder, 'cover' + ext)
-                            if good_picture(p):
+                            size = picture_size(p)
+                            if size and not is_screenshot(size):
                                 g.cover, g.cover_from, found = p, 'pack', True
+                            elif size and not g.came_with:
+                                g.came_with = p  # a screenshot: not the cover, but it can be chosen
                         except Exception:
                             pass  # no cover then: the name tile is used
                         break
@@ -398,12 +667,17 @@ def unpack_zip(zpath, workdir, cache=None):
     for g in real:
         if not g.cover:
             names = (g.stem, os.path.splitext(zname)[0]) if len(real) == 1 else (g.stem,)
-            g.cover = picture_beside(zpath, *names, cache=cache)
+            shots = []
+            g.cover = picture_beside(zpath, *names, cache=cache, shots=shots)
             if g.cover:
                 g.cover_from = 'pack'
+            elif shots and not g.came_with:
+                g.came_with = shots[0]
+        if g.cover_from == 'pack':
+            g.came_with = g.cover
     if not games and not problems:
         problems.append(Game(source=zpath, name=zname,
-                             problem='no console game inside this .zip (arcade sets are not supported here)'))
+                             problem='no console game inside this .zip'))
     return games, problems
 
 
@@ -418,20 +692,29 @@ def gather(paths, workdir):
             files.append(p)
     games = []
     cache = {}  # folder listings, read once for the whole gather (thousands of games stay fast)
+    brought = set()  # tracks a picked .cue or .m3u brings with it: not listed as games of their own
+    for f in files:
+        if file_type(f) in LIST_KINDS:
+            brought.update(os.path.normcase(p) for p in listed_paths(f)
+                           if os.path.normcase(p) != os.path.normcase(os.path.abspath(f)))
     for f in files:
         kind = file_type(os.path.basename(f))
+        if os.path.normcase(os.path.abspath(f)) in brought:
+            continue
         try:
             if kind == '.zip':
                 found, bad = unpack_zip(f, workdir, cache)
                 games += found + bad
-            elif kind in PICTURES:
-                continue  # a cover, picked up beside its game
+            elif kind in PICTURES or os.path.basename(f).lower() == 'filelist.csv':
+                continue  # a cover, picked up beside its game; a game pack's list of names
             else:
                 g = classify(f)
                 if not g.problem and not g.cover:
-                    g.cover = picture_beside(f, g.stem, cache=cache)
+                    shots = []
+                    g.cover = picture_beside(f, g.stem, cache=cache, shots=shots)
                     if g.cover:
                         g.cover_from = 'pack'
+                    g.came_with = g.cover or (shots[0] if shots else '')
                 games.append(g)
         except Exception:  # one odd file must not lose the rest of the list
             games.append(Game(source=f, name=os.path.basename(f), problem='could not be read'))
@@ -443,6 +726,8 @@ def recheck_sources(games):
     for g in games:
         if not g.problem and not os.path.isfile(g.source):
             g.problem = 'the file is no longer there'
+        elif not g.problem and any(not os.path.isfile(p) for p in g.parts):
+            g.problem = 'a file of this disc is no longer there'
 
 
 DUPLICATE = ('already on the card', 'picked twice')
@@ -456,11 +741,20 @@ def check_against_card(card, games):
             continue
         rom, _ = destination(card, g)
         key = os.path.normcase(rom)
+        parts = [os.path.normcase(os.path.join(os.path.dirname(rom), os.path.basename(p))) for p in g.parts]
         if on_card(card, g):
             g.problem = 'already on the card'
         elif key in seen:
             g.problem = 'picked twice'
+        elif any(k in seen for k in parts):
+            g.problem = 'shares a track name with another game picked: put it in its own folder name first'
+        else:
+            for p, k in zip(g.parts, parts):
+                if os.path.exists(k) and (os.path.getsize(k) != os.path.getsize(p) or sha1(k) != sha1(p)):
+                    g.problem = f'a different "{os.path.basename(p)}" is already on the card'
+                    break
         seen.add(key)
+        seen.update(parts)
 
 
 # ---- converting -------------------------------------------------------------
@@ -600,7 +894,7 @@ def bytes_needed(games):
     for g in games:
         if not g.problem:
             try:
-                total += os.path.getsize(g.source) + 200_000
+                total += os.path.getsize(g.source) + sum(os.path.getsize(p) for p in g.parts) + 200_000
             except OSError:
                 pass
     return total
@@ -612,9 +906,12 @@ def copy_checked(src, dst):
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     tmp = f'{dst}.{os.getpid()}.adding'
     try:
+        h = hashlib.sha1()
         with open(src, 'rb') as a, open(tmp, 'xb') as b:
-            shutil.copyfileobj(a, b, 1 << 20)
-        if sha1(tmp) != sha1(src):
+            for block in iter(lambda: a.read(1 << 20), b''):
+                h.update(block)
+                b.write(block)
+        if sha1(tmp) != h.hexdigest():
             raise OSError('the copy on the card did not match')
         os.rename(tmp, dst)  # fails if dst appeared meanwhile
     except BaseException:
@@ -636,11 +933,29 @@ def add_game(card, game, workdir):
         fennel_to_lua(game.source, src)
     pic = os.path.join(tempfile.mkdtemp(prefix='cov', dir=workdir), 'cover.png')
     make_cover(game).save(pic)
-    copy_checked(src, rom)
+    written = []
+    try:
+        for part in game.parts:  # the disc's tracks first, then the list that starts the game
+            dst = os.path.join(os.path.dirname(rom), os.path.basename(part))
+            if os.path.exists(dst):
+                if os.path.getsize(dst) == os.path.getsize(part) and sha1(dst) == sha1(part):
+                    continue  # the very same track is already there (the game was half-added before)
+                raise OSError(f'a different "{os.path.basename(part)}" is already on the card')
+            copy_checked(part, dst)
+            written.append(dst)
+        copy_checked(src, rom)
+    except BaseException:
+        for p in written:  # a game that could not be added leaves nothing half-done behind
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        raise
+    written.append(rom)
     if os.path.exists(cover):  # never replace a cover already there
-        return [rom], 'kept the cover already on the card'
+        return written, 'kept the cover already on the card'
     try:
         copy_checked(pic, cover)
     except OSError as e:
-        return [rom], f'added without a cover ({e})'
-    return [rom, cover], ''
+        return written, f'added without a cover ({e})'
+    return written + [cover], ''

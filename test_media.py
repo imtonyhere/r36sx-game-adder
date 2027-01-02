@@ -9,7 +9,7 @@ import tempfile
 import threading
 import zlib
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import media_core as core  # noqa: E402
@@ -109,9 +109,11 @@ def plan_checks(tmp):
             (item('video', 'a.mkv', series='S', episode=1, ep_title='Why?'), j('Videos', 'S', 'Season 1', 'S01E01 - Why.mp4')),
             (item('video', 'Film.mkv'), j('Videos', 'Movies', 'Film.mp4')),
             (item('book', 'a.pdf', title='T'), j('Books', 'Books', 'T')),
-            (item('book', 'a.pdf', title='T Vol 1', book_kind='manga'), j('Books', 'Manga', 'T Vol 1')),
-            (item('book', 'Episode 9.pdf', title='T', book_kind='manhwa', episode=3), j('Books', 'Manhwa', 'T', 'Episode 03')),
-            (item('book', 'a.pdf', title='T', book_kind='manhwa'), j('Books', 'Manhwa', 'T', 'Episode 01')),
+            (item('book', 'a.pdf', title='T Vol 1', book_kind='manga', info={'volume': 1}), j('Books', 'Manga', 'T', 'Volume 01')),
+            (item('book', 'a.pdf', title='T', book_kind='manga', chapter='7', episode=7), j('Books', 'Manga', 'T', 'Chapter 0007')),
+            (item('book', 'a.pdf', title='T', book_kind='manga'), j('Books', 'Manga', 'T', 'Volume 01')),
+            (item('book', 'Episode 9.pdf', title='T', book_kind='manhwa', episode=3), j('Books', 'Manhwa', 'T', 'Chapter 0003')),
+            (item('book', 'a.pdf', title='T', book_kind='manhwa'), j('Books', 'Manhwa', 'T', 'Chapter 0001')),
             (item('text', 'a.epub', title='T'), j('Books', 'T.epub')),
             (item('music', 'song.wma', album_dir='A/B', convert=True), j('Music', 'Other', 'Other', 'A B', 'song.mp3')),
             (item('music', 'song.flac', album_dir='A'), j('Music', 'Other', 'Other', 'A', 'song.flac')),
@@ -119,7 +121,7 @@ def plan_checks(tmp):
         ok(core.destination(it) == want, f'destination {core.destination(it)} != {want}')
     ok(core.estimate_bytes(item('video', 'a.mkv', duration=100)) == int(100 * 564000 / 8 * 1.03), 'video size')
     ok(core.estimate_bytes(item('music', 'a.wma', duration=10, convert=True)) == 240000, 'mp3 size')
-    ok(core.estimate_bytes(item('book', 'a.pdf', pages=10, book_kind='manga')) == 10 * 90 * 1024, 'manga size')
+    ok(core.estimate_bytes(item('book', 'a.pdf', pages=10, book_kind='manga')) == 10 * 110 * 1024, 'manga size')
     ok(core.estimate_bytes(item('background', 'a.png')) == 150 * 1024, 'background size')
     real = write(j(tmp, 'src', 'k.mp3'), b'12345')
     ok(core.estimate_bytes(core.Item('music', real, 'k.mp3')) == 5, 'kept music size')
@@ -127,9 +129,9 @@ def plan_checks(tmp):
     ok(s == {'title': 'T', 'kind': 'series', 'complete': True, 'language': 'Japanese', 'subtitles': 'English',
              'intro': {'start': 0, 'length': 90}, 'cover': 'cover.jpg'}, f'series_json {s}')
     ok('intro' not in core.series_json('T'), 'no intro')
-    b = core.book_json('T', 'A', 'manga', 'rtl', 3, [0, 480], j(tmp, 'x.pdf'))
-    ok(b == {'title': 'T', 'author': 'A', 'kind': 'manga', 'direction': 'rtl', 'pages': 3,
-             'page_size': [0, 480], 'source': 'x.pdf'}, f'book_json {b}')
+    b = core.book_json('T', 'A', 'manga', 'rtl', 3, j(tmp, 'x.pdf'))
+    ok(b == {'title': 'T', 'author': 'A', 'kind': 'manga', 'direction': 'rtl', 'width': 480,
+             'chapters': 3, 'source': 'x.pdf'}, f'book_json {b}')
     chap = lambda title, a, z: {'start_time': a, 'end_time': z, 'tags': {'title': title}}
     ok(core.intro_from_chapters([chap('Recap', '0', '20'), chap('OP', '20.0', '110.0')]) == {'start': 20, 'length': 90}, 'OP')
     ok(core.intro_from_chapters([chap('Opening', '0', '90')]) == {'start': 0, 'length': 90}, 'Opening')
@@ -159,7 +161,7 @@ def names_on_disk_checks(tmp):
                           ('12.pdf', 12)):
         it = core.classify(pdf(j(tmp, 'manhwa', 'Tower', name), [page(400, 600)]))
         ok((it.title, it.episode) == ('Tower', episode), f'{name}: {it.title} {it.episode}')
-        ok(core.destination(it) == j('Books', 'Manhwa', 'Tower', f'Episode {episode:02d}'), core.destination(it))
+        ok(core.destination(it) == j('Books', 'Manhwa', 'Tower', f'Chapter {episode:04d}'), core.destination(it))
     for n in (9, 10):
         write(j(tmp, 'set', f'Naruto {n:02d}.mkv'))
     for n in (2, 3):
@@ -171,9 +173,9 @@ def names_on_disk_checks(tmp):
     for name in ('Tower 12.5.pdf', 'Chapter 12.5.pdf'):
         it = core.classify(pdf(j(tmp, 'manhwa', 'Tower', name), [page(400, 600)]))
         ok((it.title, it.episode, it.ep_title) == ('Tower', 12, '12.5'), f'{name}: {it.title} {it.episode} {it.ep_title}')
-        ok(core.destination(it) == j('Books', 'Manhwa', 'Tower', 'Episode 12.5'), core.destination(it))
-    it.episode = 13  # edited by the person
-    ok(core.destination(it) == j('Books', 'Manhwa', 'Tower', 'Episode 13'), 'edited number wins')
+        ok(core.destination(it) == j('Books', 'Manhwa', 'Tower', 'Chapter 0012.5'), core.destination(it))
+    it.chapter, it.episode = '13', 13  # typed in the side panel's Chapter number box
+    ok(core.destination(it) == j('Books', 'Manhwa', 'Tower', 'Chapter 0013'), 'edited number wins')
 
     real = core.probe
     core.probe = lambda p: {'streams': [{'codec_type': 'video'}], 'format': {}}
@@ -198,7 +200,7 @@ def names_on_disk_checks(tmp):
         core.probe = real
 
     tall = core.classify(pdf(j(tmp, 'manhwa', 'Long', 'a.pdf'), [page(400, 12000)]))
-    ok(tall.info['strip_pieces'] == 10 and core.estimate_bytes(tall) == 10 * 150 * 1024, f'tall estimate {tall.info}')
+    ok(tall.info['strip_pieces'] == 12 and core.estimate_bytes(tall) == 12 * 200 * 1024, f'tall estimate {tall.info}')
 
     folder = j(tmp, 'scan')
     for n in ('film.mkv', 'film.en.srt', 'poster.JPG', 'Fanart.png', 'logo.webp', 'README.txt', 'info.txt',
@@ -548,53 +550,85 @@ def render(tmp, path, name, **kw):
     item = core.classify(path)
     ok(not item.problem, item.problem)
     out = os.path.join(tmp, name)
-    pages, size = core.render_book(item, out, **kw)
-    meta = json.load(open(os.path.join(out, 'book.json'), encoding='utf-8'))
-    ok(meta['pages'] == pages and meta['page_size'] == size and meta['source'] == item.name, f'book.json {meta}')
+    pages = core.render_book(item, out, **kw)
     ok(Image.open(os.path.join(out, 'cover.jpg')).size == (200, 280), 'cover')
+    ok(not os.path.exists(os.path.join(out, 'book.json')), 'book.json is written when copying')
     files = sorted(f for f in os.listdir(out) if f[0].isdigit())
     ok(len(files) == pages and files[0].startswith('0001.'), f'files {files}')
-    return item, [Image.open(os.path.join(out, f)) for f in files], files
+    images = [Image.open(os.path.join(out, f)) for f in files]
+    ok(all(im.width == 480 and im.height <= 1600 for im in images), f'480 wide {[i.size for i in images]}')
+    ok(all(os.path.getsize(os.path.join(out, f)) <= 400 * 1024 for f in files), 'at most 400 KB')
+    return item, images, files
 
 
 def book_checks(tmp):
     j = os.path.join
+    # review of 3 Jan: naming
+    one = lambda folder, name, size=(600, 800): core.classify(pdf(j(tmp, folder, name), [page(*size)]))  # noqa: E731
+    a, b = one('manga', 'Naruto Vol 5 Chapter 40.pdf'), one('manga', 'Naruto Vol 5 Chapter 41.pdf')
+    ok(core.destination(a) != core.destination(b) and core.destination(a).endswith('Chapter 0040'),
+       f'chapters of one volume get their own folders {core.destination(a)}')
+    it = one('manga', 'Naruto 05.pdf')
+    it.title = 'Naruto Shippuden'
+    ok(core.destination(it) == j('Books', 'Manga', 'Naruto Shippuden', 'Volume 05'), f'typed title kept {core.destination(it)}')
+    it = one('manga', 'Naruto 06.pdf')
+    it.book_kind = 'manhwa'
+    ok(core.destination(it) == j('Books', 'Manhwa', 'Naruto', 'Chapter 0006'), f'kind changed keeps the number {core.destination(it)}')
+    it = one('loose', 'Tower 12.pdf')
+    it.book_kind = 'manhwa'
+    ok(core.destination(it) == j('Books', 'Manhwa', 'Tower', 'Chapter 0012'), f'plain "Tower 12" as manhwa {core.destination(it)}')
+    it = one('loose', 'Skyline Runner - Chapter 3.pdf', (720, 1800))
+    ok(it.book_kind == 'manhwa' and core.destination(it) == j('Books', 'Manhwa', 'Skyline Runner', 'Chapter 0003'),
+       f'a short Page Printer chapter stays with its series {core.destination(it)}')
+    a, b = one('manhwa', 'Tower Chapter 12.25.pdf'), one('manhwa', 'Tower Chapter 12.pdf')
+    ok(core.destination(a).endswith('Chapter 0012.25') and core.destination(b).endswith('Chapter 0012'),
+       f'two-digit part kept {core.destination(a)}')
+    a, b = one('loose', 'Sky - Chapter 12.50.pdf', (720, 3000)), one('loose', 'Sky - Chapter 12.5.pdf', (720, 3000))
+    ok(core.destination(a) == core.destination(b), '12.50 and 12.5 are the same chapter')
+    ok(core.book_name('Con') == 'Con Book' and core.book_name('.hack') == 'hack' and '_' not in core.book_name('Nul'),
+       f'book names: {core.book_name("Con")} {core.book_name(".hack")}')
+    ok(core.norm_chapter('007') == '7' and core.norm_chapter('0.10') == '0.1' and core.norm_chapter('12.0') == '12', 'chapter spelling')
+    for name, series, vol in (('Naruto 05.pdf', 'Naruto', 5), ('One Piece_12.pdf', 'One Piece', 12)):
+        it = core.classify(pdf(j(tmp, 'manga', name), [page(600, 800)]))
+        ok(core.destination(it) == j('Books', 'Manga', series, f'Volume {vol:02d}'), f'bare number volume {core.destination(it)}')
+    it = core.classify(pdf(j(tmp, 'manga', 'Akira 1988.pdf'), [page(600, 800)]))
+    ok(core.destination(it).endswith('Volume 01'), f'a year is not a volume {core.destination(it)}')
     black = page(600, 800, [((200, 300, 400, 500), 'black')])
     path = pdf(j(tmp, 'books', 'Box Book.pdf'), [black, page(600, 800), page(600, 800, [((100, 100, 500, 700), 'red')])])
     item, images, files = render(tmp, path, 'b1')
     ok((item.book_kind, item.direction, item.pages) == ('book', 'ltr', 3), 'plain book')
     ok(files == ['0001.png', '0002.png', '0003.jpg'], f'grey png, colour jpg {files}')
-    ok(images[0].mode == 'L' and images[0].width == 640, 'grey, 640 wide')
-    # the crop stops at 640 of 1280 (the floor), so the 427 px box keeps that size
-    row = images[0].crop((0, images[0].height // 2, 640, images[0].height // 2 + 1))
-    ok(abs(sum(row.histogram()[:128]) - 427) < 8, f'margins trimmed {sum(row.histogram()[:128])}')
-    ok(images[0].height < 500, f'top and bottom trimmed {images[0].height}')
-    ok(abs(images[1].height - 853) <= 2, 'blank page stays whole')
+    ok(images[0].mode == 'L', 'grey')
+    # the crop stops at half of the 1280 render (the floor), so the 427 px box is 320 of 480
+    row = images[0].crop((0, images[0].height // 2, 480, images[0].height // 2 + 1))
+    ok(abs(sum(row.histogram()[:128]) - 320) < 8, f'margins trimmed {sum(row.histogram()[:128])}')
+    ok(images[0].height < 375, f'top and bottom trimmed {images[0].height}')
+    ok(abs(images[1].height - 640) <= 2, 'blank page stays whole')
     _, _, files = render(tmp, path, 'b2', max_pages=2)
     ok(len(files) == 2, 'max_pages')
 
     spread = page(1000, 700, [((50, 50, 450, 650), (60, 60, 60)), ((550, 50, 950, 650), (180, 180, 180))])
     path = pdf(j(tmp, 'manga', 'Spread Vol 1.pdf'), [spread])
     item, images, _ = render(tmp, path, 'm1')
-    shade = [im.getpixel((im.width // 2, 240)) for im in images]
+    shade = [im.getpixel((im.width // 2, im.height // 2)) for im in images]
     ok(item.direction == 'rtl' and len(images) == 2 and shade[0] > 150 and shade[1] < 90, f'right half first {shade}')
-    ok(all(im.height == 480 and im.mode == 'L' for im in images), '480 tall, grey')
+    ok(all(im.mode == 'L' and abs(im.height - 672) <= 2 for im in images), f'grey {[i.size for i in images]}')
     item.direction = 'ltr'
     core.render_book(item, j(tmp, 'm2'))
-    ok(Image.open(j(tmp, 'm2', '0001.png')).getpixel((100, 240)) < 90, 'left first when ltr')
+    ok(Image.open(j(tmp, 'm2', '0001.png')).getpixel((100, 336)) < 90, 'left first when ltr')
 
     # a webtoon: panels 450 tall with 60 white between, split over pages of 1000
-    strip = page(400, 8000)
+    strip = page(480, 8000)
     d = ImageDraw.Draw(strip)
     panels = [(y, y + 450) for y in range(30, 7500, 510)]
     for a, z in panels:
         for y in range(a, z):  # no row inside a panel is one colour
-            d.line((20, y, 200, y), fill=(0, 0, 0))
-            d.line((201, y, 380, y), fill=(120, 40, 40))
-    path = pdf(j(tmp, 'webtoon', 'Tower', 'Episode 2.pdf'), [strip.crop((0, y, 400, y + 1000)) for y in range(0, 8000, 1000)])
+            d.line((20, y, 240, y), fill=(0, 0, 0))
+            d.line((241, y, 460, y), fill=(120, 40, 40))
+    path = pdf(j(tmp, 'webtoon', 'Tower', 'Episode 2.pdf'), [strip.crop((0, y, 480, y + 1000)) for y in range(0, 8000, 1000)])
     item, images, files = render(tmp, path, 'w1')
     ok((item.book_kind, item.title, item.episode) == ('manhwa', 'Tower', 2), f'manhwa {item.title} {item.episode}')
-    ok(all(f.endswith('.jpg') for f in files) and all(im.width == 400 for im in images), 'jpg 400')
+    ok(all(f.endswith('.jpg') for f in files), 'jpg')
     ok(all(800 <= im.height <= 1600 for im in images), f'heights {[i.height for i in images]}')
     ok(abs(sum(im.height for im in images) - 8000) <= 8, 'nothing lost')
     y = 0
@@ -602,7 +636,7 @@ def book_checks(tmp):
         y += im.height
         ok(not any(a + 2 < y < z - 2 for a, z in panels), f'cut at {y} is through a panel')
     for total in (1000, 1700, 2100, 2300, 3100):  # endings of every length, no gaps to cut at
-        noisy = Image.effect_noise((400, total), 80).convert('RGB')
+        noisy = Image.effect_noise((480, total), 30).convert('RGB')
         path = pdf(j(tmp, 'webtoon', f'T{total}', 'a.pdf'), [noisy])
         _, images, _ = render(tmp, path, f'n{total}')
         heights = [i.height for i in images]
@@ -671,12 +705,12 @@ def printed_webtoon_checks(tmp):
         pages.append((pictures, ''))
     path = raw_pdf(j(tmp, 'webtoon', 'Printed', 'Episode 1.pdf'), pages)
     item, images, _ = render(tmp, path, 'printed')
-    strip = Image.new('RGB', (400, sum(i.height for i in images)))
+    strip = Image.new('RGB', (480, sum(i.height for i in images)))
     for n, im in enumerate(images):
         strip.paste(im, (0, sum(i.height for i in images[:n])))
-    ok(strip.size == (400, 4 * 500 + 20), f'only the pictures, each once {strip.size}')
-    for y, want in ((5, shades[0]), (750, shades[1]), (1250, shades[2]), (1750, shades[3]), (2010, (90, 0, 90))):
-        got = strip.getpixel((200, y))
+    ok(strip.size == (480, 4 * 600 + 24), f'only the pictures, each once {strip.size}')
+    for y, want in ((5, shades[0]), (900, shades[1]), (1500, shades[2]), (2100, shades[3]), (2412, (90, 0, 90))):
+        got = strip.getpixel((240, y))
         ok(max(abs(a - b) for a, b in zip(got, want)) < 12, f'order at {y}: {got}')
     ok(all(max(lo for lo, _ in [c.getextrema() for c in im.split()]) < 100 for im in images), 'no white paper')
 
@@ -687,7 +721,7 @@ def printed_webtoon_checks(tmp):
     pages.insert(2, ([], '0.5 g 100 100 400 600 re f'))  # a page with no picture must not vanish
     path = raw_pdf(j(tmp, 'webtoon', 'Near', 'Episode 1.pdf'), pages)
     item, images, _ = render(tmp, path, 'near')
-    want = sum(round(1000 * 400 / im.width) for im in near) + 533
+    want = sum(round(1000 * 480 / im.width) for im in near) + 640
     ok(item.info['webtoon_mode'] == 'pictures' and abs(sum(i.height for i in images) - want) <= 2,
        f'near widths and a plain page {sum(i.height for i in images)} {want}')
     limit, core.MAX_PIXELS = core.MAX_PIXELS, 850_000  # the 900 px picture is now "too big"
@@ -706,18 +740,151 @@ def printed_webtoon_checks(tmp):
     path = raw_pdf(j(tmp, 'webtoon', 'Ends', 'Episode 1.pdf'), [plain, *art[:6], plain, *art[6:], plain])
     item, images, _ = render(tmp, path, 'ends')
     total = sum(i.height for i in images)
-    ok(item.info['webtoon_dropped'] == 2 and abs(total - (12 * 500 + 533)) <= 2, f'ends dropped {item.info} {total}')
-    ok(max(abs(a - b) for a, b in zip(images[0].getpixel((200, 5)), (200, 30, 30))) < 12, 'starts at the artwork')
+    ok(item.info['webtoon_dropped'] == 2 and abs(total - (12 * 600 + 640)) <= 2, f'ends dropped {item.info} {total}')
+    ok(max(abs(a - b) for a, b in zip(images[0].getpixel((240, 5)), (200, 30, 30))) < 12, 'starts at the artwork')
 
     # drawings only, no stored pictures: the printed page itself is used, header and all
     path = raw_pdf(j(tmp, 'webtoon', 'Drawn', 'Episode 1.pdf'), [([], '0.2 0.4 0.6 rg 100 100 400 600 re f')] * 2)
     _, images, _ = render(tmp, path, 'drawn')
-    ok(abs(sum(i.height for i in images) - 2 * 533) <= 3, f'pages rendered {[i.height for i in images]}')
-    ok(core.classify(path).info['strip_pieces'] == 1, 'estimate pieces')
+    ok(abs(sum(i.height for i in images) - 2 * 640) <= 3, f'pages rendered {[i.height for i in images]}')
+    ok(core.classify(path).info['strip_pieces'] == 2, 'estimate pieces')
     item = core.classify(path)
     core.render_book(item, j(tmp, 'drawn2'))
     ok(item.info['webtoon_mode'] == 'pages' and item.info['webtoon_dropped'] == 0, 'page mode recorded')
-    ok(images[0].crop((0, 0, 400, 30)).convert('L').getextrema()[0] < 100, 'header text is there')
+    ok(images[0].crop((0, 0, 480, 36)).convert('L').getextrema()[0] < 100, 'header text is there')
+
+
+def panels_picture(w, h, step=600, gap=80):
+    """A strip of drawn panels with white gaps, like a webtoon."""
+    im = page(w, h)
+    d = ImageDraw.Draw(im)
+    for y in range(gap, h - step, step):
+        d.rectangle((w // 20, y, w - w // 20, y + step - gap), fill=(60, 90, 160), outline=(0, 0, 0), width=6)
+        d.ellipse((w // 4, y + 40, w * 3 // 4, y + step - gap - 40), fill=(220, 180, 120))
+    return im
+
+
+def page_printer_checks(tmp):
+    j = os.path.join
+    folder = j(tmp, 'printer')  # no folder says manhwa: the shape does
+    want = {'0': 'Chapter 0000', '0.1': 'Chapter 0000.1', '1': 'Chapter 0001', '12.5': 'Chapter 0012.5'}
+    made = []
+    for number, chapter in want.items():
+        path = pdf(j(folder, f'Skyline Runner - Chapter {number}.pdf'), [panels_picture(720, 4000)])
+        it = core.classify(path)
+        ok((it.book_kind, it.title, it.chapter) == ('manhwa', 'Skyline Runner', number), f'{number}: {it}')
+        ok(it.info['page_printer'], 'from Page Printer')
+        ok(core.destination(it) == j('Books', 'Manhwa', 'Skyline Runner', chapter),
+           f'{number}: {core.destination(it)}')
+        made.append(core.destination(it))
+    ok(len(set(made)) == 4, f'four different folders {made}')
+    info = core.book_info(it, 4)
+    ok(info['source'] == 'Page Printer' and info['title'] == 'Skyline Runner' and info['chapters'] == 4, f'{info}')
+    # the same name in a manga folder is manga by chapter
+    it = core.classify(pdf(j(tmp, 'manga', 'Skyline Runner - Chapter 12.pdf'), [page(600, 850)]))
+    ok(core.destination(it) == j('Books', 'Manga', 'Skyline Runner', 'Chapter 0012'), core.destination(it))
+    for name, series, tail in (('Death Note Volume 1 - PDF Room.pdf', 'Death Note', 'Volume 01'),
+                               ('Naruto Chapter 5.5 - The Test.pdf', 'Naruto', 'Chapter 0005.5'),
+                               ('Vol 2.pdf', 'Bleach', 'Volume 02'), ('Bleach.pdf', 'Bleach', 'Volume 01')):
+        it = core.classify(pdf(j(tmp, 'manga', 'Bleach', name), [page(600, 850)]))
+        ok(core.destination(it) == j('Books', 'Manga', series, tail), f'{name}: {core.destination(it)}')
+    # a book read by its numbers keeps them when the person says it is manga
+    it = core.classify(pdf(j(tmp, 'plain', 'Death Note Volume 3.pdf'), [page(600, 850)]))
+    it.book_kind = 'manga'
+    ok(core.destination(it) == j('Books', 'Manga', 'Death Note', 'Volume 03'), core.destination(it))
+    # several ordinary pages are not a webtoon
+    it = core.classify(pdf(j(tmp, 'plain', 'Novel.pdf'), [page(600, 850)] * 12))
+    ok(it.book_kind == 'book', 'a novel is not a webtoon')
+
+    ok(core.book_name('Re:Zero (Part_2) & "Co"!') == 'Re Zero Part 2 Co', core.book_name('Re:Zero (Part_2) & "Co"!'))
+    ok(core.book_name("Frieren - Beyond Journey's End No. 8") == "Frieren - Beyond Journey's End No. 8", 'kept marks')
+    ok(core.book_name('பொன்னியின் செல்வன்') == 'பொன்னியின் செல்வன்', 'Tamil letters and vowel signs kept')
+    ok(core.book_name('???') == 'Untitled', 'never empty')
+
+
+def tall_page_checks(tmp):
+    j = os.path.join
+    # one very tall page at full site width: at 480 it is 19500 tall, so it is rendered in bands
+    source = panels_picture(1600, 65000)
+    path = pdf(j(tmp, 'tall', 'Sky - Chapter 3.pdf'), [source])
+    item = core.classify(path)
+    w, h = core.open_pdf(path).page_shape(0)
+    ok(core._very_tall(w, h), 'very tall')
+    small = source.resize((480, 19500), Image.LANCZOS)
+    docs = [('pdfium', core.open_pdf(path))]
+    try:
+        import fitz  # the backup PDF reader cuts bands its own way
+        docs.append(('PyMuPDF', core._Fitz(fitz, path)))
+    except ImportError:
+        pass
+    for name, doc in docs:
+        bands = [doc.render_band(0, 480, k / 5, (k + 1) / 5) for k in range(5)]
+        ok(all(b.width == 480 for b in bands) and sum(b.height for b in bands) in (19500, 19501),
+           f'{name} bands {[b.size for b in bands]}')
+        y = 0
+        for b in bands:
+            b = b.crop((0, 0, 480, min(b.height, 19500 - y)))
+            diff = ImageStat.Stat(ImageChops.difference(b, small.crop((0, y, 480, y + b.height)))).mean
+            ok(max(diff) < 4, f'{name} band at {y} shows its own part {diff}')
+            y += b.height
+        doc.close()
+    _, images, _ = render(tmp, path, 'tall1')  # its stored picture is too big to open: rendered
+    ok(abs(sum(i.height for i in images) - 19500) <= 4, f'nothing lost {sum(i.height for i in images)}')
+    # a normal sized stored picture, but the page at 480 wide is over the limit
+    path = pdf(j(tmp, 'tall', 'Sky - Chapter 4.pdf'), [panels_picture(720, 6000)])
+    limit, core.MAX_PIXELS = core.MAX_PIXELS, 1_000_000
+    try:
+        item, images, _ = render(tmp, path, 'tall2')
+        ok(abs(sum(i.height for i in images) - 4000) <= 3, f'not shrunk below 480 {[i.size for i in images]}')
+        # the same tall page in a manga folder is cut into pages, not shrunk
+        path = pdf(j(tmp, 'manga', 'Long Vol 1.pdf'), [panels_picture(720, 6000)])
+        _, images, _ = render(tmp, path, 'tall3')
+        ok(abs(sum(i.height for i in images) - 4000) <= 3, f'manga strip {[i.size for i in images]}')
+    finally:
+        core.MAX_PIXELS = limit
+
+
+def limit_checks(tmp):
+    j = os.path.join
+    # a page taller than 1600 after resizing is cut
+    path = pdf(j(tmp, 'manga', 'Narrow Vol 1.pdf'), [panels_picture(480, 2500, step=400)])
+    item, images, _ = render(tmp, path, 'cut')
+    ok(len(images) == 2 and abs(sum(i.height for i in images) - 2500) <= 2, f'cut {[i.size for i in images]}')
+    # noise does not compress: PNG becomes JPG and the quality drops until it fits
+    noise = Image.effect_noise((480, 1500), 100).convert('RGB')
+    stem = j(tmp, 'noise')
+    core._save_picture(noise, stem, False)
+    ok(os.path.isfile(stem + '.jpg') and not os.path.exists(stem + '.png'), 'big grey PNG saved as JPG')
+    colour = Image.merge('RGB', [Image.effect_noise((480, 1600), 100) for _ in range(3)])
+    core._save_picture(colour, j(tmp, 'noisec'), True)
+    first = j(tmp, 'q85.jpg')
+    colour.save(first, quality=85)
+    ok(os.path.getsize(j(tmp, 'noisec.jpg')) < os.path.getsize(first), 'quality lowered')
+    limit, core.MAX_PAGES = core.MAX_PAGES, 2
+    try:
+        item = core.classify(pdf(j(tmp, 'manga', 'Many Vol 1.pdf'), [page(600, 850)] * 3))
+        try:
+            core.render_book(item, j(tmp, 'many'))
+            ok(False, 'too many pictures were written')
+        except core.ConvertError as e:
+            ok('more than 2 pictures' in str(e) and os.listdir(j(tmp, 'many')) == [], f'{e}')
+    finally:
+        core.MAX_PAGES = limit
+
+    # book.json: ours is replaced, someone else's is kept
+    new = write(j(tmp, 'new.json'), b'{"width": 480, "kind": "manhwa", "chapters": 2}')
+    ours = write(j(tmp, 'ours', 'book.json'), b'{"width": 480, "kind": "manhwa", "chapters": 1}')
+    ok(core.put_book_json(new, ours) and json.load(open(ours))['chapters'] == 2, 'ours updated')
+    ok(os.listdir(j(tmp, 'ours')) == ['book.json'], 'no temp file left')
+    for n, foreign in enumerate((b'{"kind": "manhwa", "pages": 3}', b'not json', b'[1]')):
+        path = write(j(tmp, f'foreign{n}', 'book.json'), foreign)
+        ok(not core.put_book_json(new, path) and open(path, 'rb').read() == foreign, f'foreign kept {foreign}')
+    series = j(tmp, 'series')
+    for name in ('Chapter 0001', 'Chapter 0012.5', 'Volume 02'):
+        write(j(series, name, '0001.jpg'))
+    write(j(series, 'Chapter 0003', '0002.jpg'))  # half-copied
+    write(j(series, 'Other', '0001.jpg'))
+    ok(core.count_chapters(series) == 3, f'chapters {core.count_chapters(series)}')
 
 
 def card_search_checks(tmp):
@@ -868,6 +1035,9 @@ def main():
         names_on_disk_checks(tmp)
         subtitle_name_checks(tmp)
         printed_webtoon_checks(tmp)
+        page_printer_checks(tmp)
+        tall_page_checks(tmp)
+        limit_checks(tmp)
         picture_checks(tmp)
         card_search_checks(tmp)
         print(f'media adder: {checks} checks passed')

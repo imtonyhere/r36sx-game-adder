@@ -155,15 +155,80 @@ def cover_checks():
     ok(im is not None and all('Game_Boy_Color' in u for u in asked), '.gbc looks in the Color set')
     ok(cs.libretro_cover('x.p8.png', 'x', 'pico8', fetch_only) is None, 'no libretro set for PICO-8')
 
+    # libretro's list of names: only the right picture is asked for
+    idx = {}
+    for n in ['Tetris (World) (Rev 1)', 'Tetris (Japan) (En)', 'Tetris (Bulletproof) (Japan)', 'Tetris (Europe) (Beta)',
+              'Deadeus (World) (v1.1.0)', 'Deadeus (World) (v1.3.8)', 'A_ B_ (USA)']:
+        idx.setdefault(cs._plain(n.split(' (')[0]), []).append(n)
+    ok(cs._index_pick(idx, 'Tetris.gb', 'Tetris') == 'Tetris (World) (Rev 1)', 'list: best region, not another game or a beta')
+    ok(cs._index_pick(idx, 'Tetris (Japan) (En).gb', 'Tetris') == 'Tetris (Japan) (En)', 'list: the exact file name first')
+    ok(cs._index_pick(idx, 'Deadeus.gb', 'Deadeus') == 'Deadeus (World) (v1.3.8)', 'list: the newest version')
+    ok(cs._index_pick(idx, 'A: B.gb', 'A: B') == 'A_ B_ (USA)', 'list: odd characters')
+    ok(cs._index_pick(idx, 'Nope.gb', 'Nope') is None, 'list: not there')
+    asked.clear()
+    im = cs.libretro_cover('Tetris.gb', 'Tetris', 'gb', lambda u: asked.append(u) or Image.new('RGBA', (200, 180)),
+                           index=lambda r: idx)
+    ok(im is not None and len(asked) == 1 and 'Tetris%20%28World%29%20%28Rev%201%29.png' in asked[0], 'list: one request')
+    ok(cs._index_pick({'foo': ['Foo (USA) (Rev 9)', 'Foo (USA) (Rev 10)']}, 'Foo.gb', 'Foo') == 'Foo (USA) (Rev 10)',
+       'list: Rev 10 is newer than Rev 9')
+    ok(cs._index_pick({'foo': ['Foo (USA) [b]', 'Foo (USA)']}, 'Foo.gb', 'Foo') == 'Foo (USA)', 'list: no bad dumps')
+    ok(cs._index_pick({'foo': ['Foo (World)', 'Foo (Japan)']}, 'foo (japan).gb', 'Foo') == 'Foo (Japan)',
+       'list: exact file name in any case')
+    import json as _json
+    tree = {'truncated': False, 'tree': [{'path': 'Foo (World).png', 'mode': '120000'},
+                                         {'path': 'Foo (USA).png', 'mode': '100644'}, {'path': 'x.txt', 'mode': '100644'}]}
+    ok(cs.parse_index(_json.dumps(tree).encode()) == {'foo': ['Foo (USA)']}, 'list: links and other files left out')
+    ok(cs.parse_index(_json.dumps(dict(tree, truncated=True)).encode()) is None, 'list: a cut-short list is not used')
+    ok(cs.parse_index(b'{"tree": []}') is None, 'list: an empty list is not used')
+    cs._INDEX['Fail_Set'] = (0, None); cs.forget_failed_lists()
+    ok('Fail_Set' not in cs._INDEX, 'a failed list is asked again when the internet is back')
+    asked.clear()
+    ok(cs.libretro_cover('Nope.gb', 'Nope', 'gb', fetch_only, index=lambda r: idx) is None and asked == [],
+       'list: nothing asked for a game that is not in it')
+
     shapes = {'http://img/0.png': (800, 200), 'http://img/1.png': (300, 300)}
     def fetch_web(url):
         if 'libretro' in url or 'raw.githubusercontent' in url:
             return None
         size = shapes.get(url)
         return Image.new('RGBA', size) if size else None
-    sg = cs.Suggestions('X', 'gb', page=fake_page)
+    def worded_page(q, first):  # the same results, with the words Bing shows next to them
+        return [cs.Hit(f, t, 'X Game Boy box art') for f, t in fake_page(q, first)]
+    sg = cs.Suggestions('X', 'gb', page=worded_page)
     im, src = cs.auto_cover('X.gb', 'X', 'gb', sg, fetch_web)
     ok(im is not None and im.size == (300, 300) and src == 'image search', 'skips a banner, takes the box shape')
+    im, src = cs.auto_cover('X.gb', 'X', 'gb', cs.Suggestions('X', 'gb', page=fake_page), fetch_web)
+    ok(im is None, 'a box-shaped picture with nothing saying it is this game is not used')
+
+    # judging: the best of the first ten, not the first that fits
+    def pic(w, h, seed):
+        import random
+        rnd = random.Random(seed)
+        im = Image.new('RGB', (w, h))
+        im.putdata([(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256)) for _ in range(w * h)])
+        return im
+    box = pic(420, 600, 1)
+    shot_text = 'Star Runner NES gameplay screenshot youtube'
+    box_text = 'Star Runner (USA) NES box art front cover'
+    cands = [(pic(300, 300, 2), shot_text), (pic(440, 620, 3), 'Star Runner cartridge label ebay lot'),
+             (box, box_text)]
+    best, score = cs.judge(cands, 'Star Runner')
+    ok(best is box and score >= cs.MIN_SCORE, f'box art chosen over gameplay and cartridge pictures ({score:.1f})')
+    best, score = cs.judge([(pic(420, 600, 4), 'Other Game SNES box art')], 'Star Runner')
+    ok(score < cs.MIN_SCORE, f'another game\'s box art is not good enough ({score:.1f})')
+    same = box.resize((300, 430))
+    best, score = cs.judge([(pic(420, 600, 5), 'Star Runner'), (box, 'Star Runner'), (same, 'Star Runner')], 'Star Runner')
+    ok(best is box, 'a picture that two results agree on wins')
+    ok(cs.judge([(Image.new('RGB', (320, 240)), box_text)], 'Star Runner')[0] is None, 'a screenshot is never judged a cover')
+    snes = pic(420, 600, 6)
+    best, _ = cs.judge([(snes, 'Star Runner Super Nintendo box art'), (box, 'Star Runner box art')], 'Star Runner', 'nes')
+    ok(best is box, 'a box said to be for another console loses')
+    ok(not cs.other_console('Star Runner NES and SNES box', 'nes') and cs.other_console('Star Runner Genesis box', 'nes'),
+       'other console: only when this console is not named too')
+    ok(not cs.other_console('Deadeus Game Boy cover', 'gb') and cs.other_console('Deadeus Game Boy Advance cover', 'gb'),
+       'Game Boy is not Game Boy Advance')
+    ok(cs.text_score('Kaiju No 8 Game Boy Advance cover', 'Kaiju No. 8') > cs.text_score('Kaiju No 8 gameplay screenshot', 'Kaiju No. 8'),
+       'words: cover beats gameplay screenshot')
     ok(sg.next_ten()[0][0] == 'http://img/0.png', 'Change cover starts from the first ten')
     none, src = cs.auto_cover('X.gb', 'X', 'gb', cs.Suggestions('X', 'gb', page=lambda q, f: []), fetch_web)
     ok(none is None and src == '', 'nothing found')
@@ -210,7 +275,7 @@ def cover_checks():
     cs.libretro_cover('Y.gb', 'Y', 'gb', fetch_only, keep_going=lambda: False)
     ok(asked == [], 'unticked: nothing more is asked')
     stop = iter([True, True, False])
-    im, src = cs.auto_cover('Z.gb', 'Z', 'gb', cs.Suggestions('Z', 'gb', page=fake_page), fetch_web,
+    im, src = cs.auto_cover('Z.gb', 'Z', 'gb', cs.Suggestions('Z', 'gb', page=worded_page), fetch_web,
                             keep_going=lambda: next(stop, False))
     ok(im is None, 'a search that is stopped gives no cover')
     im, src = cs.auto_cover('Z.gb', 'Z', 'gb', cs.Suggestions('Z', 'gb', page=fake_page), fetch_web, seconds=0)
@@ -243,9 +308,170 @@ def main():
         amb = core.classify(write(os.path.join(pc, 'x.bin')))
         ok(amb.console == 'md' and amb.choices == ['md', 'a26'] and not amb.problem, '.bin asks')
         for name, word in (('setup.exe', 'Windows program'), ('fix.ips', 'patch'), ('big.7z', 'unpack'),
-                           ('disc.iso', 'disc'), ('notes.txt', 'not a console game')):
+                           ('notes.txt', 'not a console game')):
             g = core.classify(write(os.path.join(pc, name)))
             ok(word in g.problem and not g.console, f'{name} refused')
+
+        # PlayStation discs
+        psdir = os.path.join(tmp, 'ps')
+        for name in ('Pool.PBP', 'Racer.iso', 'Fighter.img', 'Quake.chd'):
+            g = core.classify(write(os.path.join(psdir, name)))
+            ok(g.console == 'psx' and not g.problem, f'{name} is a PlayStation game')
+        ok(core.destination(card, g)[0].endswith(os.path.join('roms', 'ps1r', 'Quake.chd')), 'PlayStation goes to roms/ps1r')
+        write(os.path.join(psdir, 'Crash (Track 1).bin')); write(os.path.join(psdir, 'Crash (Track 2).bin'))
+        with open(os.path.join(psdir, 'Crash.cue'), 'w') as f:
+            f.write('FILE "Crash (Track 1).bin" BINARY\n  TRACK 01 MODE2/2352\nFILE "Crash (Track 2).bin" BINARY\n')
+        with open(os.path.join(psdir, 'Broken.cue'), 'w') as f:
+            f.write('FILE "Gone.bin" BINARY\n')
+        with open(os.path.join(psdir, 'Sneaky.cue'), 'w') as f:
+            f.write('FILE "..\\secret.bin" BINARY\n')
+        cue = core.classify(os.path.join(psdir, 'Crash.cue'))
+        ok(cue.console == 'psx' and not cue.problem and len(cue.parts) == 2, 'a .cue brings its two tracks')
+        ok('missing' in core.classify(os.path.join(psdir, 'Broken.cue')).problem, 'a .cue with a missing track is a red line')
+        ok('not in the same folder' in core.classify(os.path.join(psdir, 'Sneaky.cue')).problem, 'a .cue cannot reach outside its folder')
+        listed = core.gather([psdir], tmp)
+        ok(not any(x.name.endswith('.bin') for x in listed), 'tracks of a .cue are not listed as games of their own')
+        with open(os.path.join(psdir, 'Big.bin'), 'wb') as f:
+            f.truncate(core.MAX_GAME + 1)
+        ok(core.classify(os.path.join(psdir, 'Big.bin')).console == 'psx', 'a huge .bin is a PlayStation disc, not Mega Drive')
+        os.remove(os.path.join(psdir, 'Big.bin'))
+        card2 = tempfile.mkdtemp(); os.makedirs(os.path.join(card2, 'roms', 'ps1r')); os.makedirs(os.path.join(card2, 'frogui'))
+        written, warn = core.add_game(card2, cue, tmp)
+        got = sorted(os.listdir(os.path.join(card2, 'roms', 'ps1r')))
+        ok(got == ['Crash (Track 1).bin', 'Crash (Track 2).bin', 'Crash.cue', 'Imgs'] and len(written) == 4,
+           f'adding a .cue copies its tracks and a cover ({got})')
+        ok(core.bytes_needed([cue]) > 2 * len(b'\x00game'), 'space needed counts the tracks')
+        shutil.rmtree(card2, ignore_errors=True)
+
+        # review of 2 Jan: PlayStation lists
+        rv = os.path.join(tmp, 'psrev'); os.makedirs(rv)
+        def put(name, data):
+            with open(os.path.join(rv, name), 'wb') as f:
+                f.write(data)
+            return os.path.join(rv, name)
+        put('e1.bin', b'\x00one'); put('e2.bin', b'\x00two')
+        bom = core.classify(put('E.cue', b'\xef\xbb\xbfFILE "e1.bin" BINARY\r\nFILE "e2.bin" BINARY\r\n'))
+        ok(not bom.problem and len(bom.parts) == 2, 'a .cue with the UTF-8 marker keeps its first track')
+        put('Pok\xe9mon.bin', b'\x00p')
+        old = core.classify(put('P.cue', b'FILE "Pok\xe9mon.bin" BINARY\n'))
+        ok(not old.problem, 'a .cue in the older Windows encoding works')
+        music = core.classify(put('album.m3u', b'song1.mp3\nsong2.mp3\n'))
+        ok('not part of a game disc' in music.problem, 'a music playlist is not a PlayStation game')
+        ok('not part of a game disc' in core.classify(put('D.cue', b'FILE "notes.txt" BINARY\n')).problem,
+           'a .cue cannot bring other kinds of files')
+        ok('names itself' in core.classify(put('Self.m3u', b'Self.m3u\n')).problem, 'a list naming itself is a red line')
+        for i in (1, 2, 3):
+            with open(os.path.join(rv, f'disc{i}.chd'), 'wb') as f:
+                f.truncate(core.MAX_DISC // 2)
+        multi = core.classify(put('Big.m3u', b'disc1.chd\ndisc2.chd\ndisc3.chd\n'))
+        ok(not multi.problem, 'three discs together over 1 GB are fine when each disc is not')
+        put('h1.bin', b'\x00h1'); put('h2.bin', b'\x00h2'); put('H.cue', b'FILE "h1.bin" BINARY\nFILE "h2.bin" BINARY\nFILE "h3.bin" BINARY\n')
+        listed = {x.name: x for x in core.gather([rv], tmp)}
+        ok('H.cue' in listed and listed['H.cue'].problem and 'h1.bin' not in listed and 'h2.bin' not in listed,
+           'a broken .cue: its tracks are not offered as games')
+        ok('e1.bin' not in listed and 'Self.m3u' in listed, 'tracks hidden; a list naming itself still shows (red)')
+        for name in ('disc1.chd', 'disc2.chd', 'disc3.chd'):
+            os.remove(os.path.join(rv, name))
+        # two games with a track of the same name
+        a1 = os.path.join(rv, 'A'); b1 = os.path.join(rv, 'B'); os.makedirs(a1); os.makedirs(b1)
+        for d, data in ((a1, b'\x00AAAA'), (b1, b'\x00BBBB')):
+            open(os.path.join(d, 'track01.bin'), 'wb').write(data)
+            open(os.path.join(d, os.path.basename(d) + '.cue'), 'w').write('FILE "track01.bin" BINARY\n')
+        ga_, gb_ = core.classify(os.path.join(a1, 'A.cue')), core.classify(os.path.join(b1, 'B.cue'))
+        card3 = tempfile.mkdtemp(); os.makedirs(os.path.join(card3, 'roms', 'ps1r')); os.makedirs(os.path.join(card3, 'frogui'))
+        core.check_against_card(card3, [ga_, gb_])
+        ok(not ga_.problem and 'shares a track name' in gb_.problem, 'two picked discs with the same track name: the second is red')
+        core.add_game(card3, ga_, tmp)
+        gb_.problem = ''
+        core.check_against_card(card3, [gb_])
+        ok('different "track01.bin"' in gb_.problem, 'a different track already on the card: red line')
+        try:
+            gb_.problem = ''
+            core.add_game(card3, gb_, tmp)
+            ok(False, 'must refuse a different track')
+        except OSError:
+            ok(not os.path.exists(os.path.join(card3, 'roms', 'ps1r', 'B.cue')), 'refused: nothing of B written')
+        # a failed add removes the tracks it copied
+        c1 = os.path.join(rv, 'C'); os.makedirs(c1)
+        open(os.path.join(c1, 'c1.bin'), 'wb').write(b'\x00c1'); open(os.path.join(c1, 'track01.bin'), 'wb').write(b'\x00CCCC')
+        open(os.path.join(c1, 'C.cue'), 'w').write('FILE "c1.bin" BINARY\nFILE "track01.bin" BINARY\n')
+        gc_ = core.classify(os.path.join(c1, 'C.cue'))
+        try:
+            core.add_game(card3, gc_, tmp)
+            ok(False, 'must fail on the clashing track')
+        except OSError:
+            ok(not os.path.exists(os.path.join(card3, 'roms', 'ps1r', 'c1.bin')), 'a failed add leaves no half-copied tracks')
+        os.remove(os.path.join(c1, 'c1.bin'))
+        gc_.problem = ''
+        core.recheck_sources([gc_])
+        ok('no longer there' in gc_.problem, 'a deleted track is noticed before adding')
+        shutil.rmtree(card3, ignore_errors=True)
+        # zips: Mega Drive games next to a playlist are kept; a big zipped .bin is a disc
+        zp = os.path.join(rv, 'mixed.zip')
+        with zipfile.ZipFile(zp, 'w') as z:
+            z.writestr('Sonic.bin', b'\x00s' * 100); z.writestr('Streets.bin', b'\x00t' * 100)
+            z.writestr('soundtrack/ost.m3u', 'a.mp3\n')
+        found, bad = core.unpack_zip(zp, tmp)
+        ok(sorted(g.name for g in found) == ['Sonic.bin', 'Streets.bin'], 'a playlist in a zip does not hide its games')
+        # arcade sets (MAME): the whole .zip is the game
+        ar = os.path.join(rv, 'MAME'); os.makedirs(ar)
+        with open(os.path.join(ar, 'FILELIST.CSV'), 'w', encoding='utf-8-sig') as f:
+            f.write('sf2.zip,Street Fighter II(World 910522),x\nclone1.zip,Clone Game(Japan),y\n')
+        def arc(name, files):
+            with zipfile.ZipFile(os.path.join(ar, name), 'w') as z:
+                for n in files:
+                    z.writestr(n, b'\x00chip')
+        arc('SF2.ZIP', ['sf2e.30g', 'sf2e.37g', 'sf2-5m.4a', 'b02_17.p8'])
+        arc('clone1.zip', ['dk3cj.7e'])
+        arc('lonebin.zip', ['prg7.bin'])
+        from PIL import Image as _Im
+        _Im.new('RGB', (300, 400), (10, 120, 200)).save(os.path.join(ar, 'SF2.png'))
+        got = {x.name: x for x in core.gather([ar], tmp)}
+        sf2 = got.get('sf2.zip')
+        ok(sf2 is not None and sf2.console == 'arcade' and sf2.source.endswith('SF2.ZIP'), 'an arcade set is one game: the whole zip')
+        ok(sf2 is not None and sf2.title == 'Street Fighter II' and sf2.cover, 'its full name from FILELIST.CSV, and its picture')
+        ok(got.get('clone1.zip') is not None and got['clone1.zip'].console == 'arcade', 'a clone set with one chip is arcade')
+        ok(got.get('lonebin.zip') is not None and got['lonebin.zip'].console == 'arcade', 'a lone .bin in a MAME folder is arcade')
+        ok(not any(n.lower() == 'filelist.csv' for n in got), 'the pack\'s FILELIST.CSV is not listed')
+        ok(core.destination(card, sf2)[0].endswith(os.path.join('roms', 'arcade', 'sf2.zip')), 'arcade goes to roms/arcade in small letters')
+        ok(core.classify(write(os.path.join(rv, 'x.fba'))).problem.startswith('a game packed for the factory'), '.fba refused')
+        # review of 2 Jan: console games with extras are never taken as arcade (outside a MAME folder)
+        other = os.path.join(rv, 'downloads'); os.makedirs(other)
+        cases = {'celeste.zip': ['Celeste.gb', 'Celeste.sym', 'Celeste.map'], 'tobu.zip': ['tobu.gb', 'LICENSE', 'AUTHORS'],
+                 'tetris.zip': ['tetris.gb', 'tetris.sav', 'tetris.srm'], 'sonic.zip': ['Sonic.bin', 'Sonic.srm'],
+                 'xeno.zip': ['xeno.bin', 'README'], 'game.zip': ['game.nes', 'Thumbs.db', '.DS_Store'],
+                 'porklike.zip': ['porklike.p8', 'a.lua', 'b.lua'], 'win.zip': ['Celeste.exe', 'x.dll', 'data.pak'],
+                 'games.zip': ['sf2.zip', 'kof97.zip', '1942.zip'], 'ff7.zip': ['ff7.mdf', 'ff7.mds'],
+                 'doom.zip': ['doom.wad'], 'music.zip': ['a.mp3', 'b.mp3'], 'lone.zip': ['prg7.bin']}
+        for name, files in cases.items():
+            zinfos = []
+            with zipfile.ZipFile(os.path.join(other, name), 'w') as z:
+                for n in files:
+                    z.writestr(n, b'\x00x')
+            zinfos = zipfile.ZipFile(os.path.join(other, name)).infolist()
+            ok(not core.is_arcade_zip(name, zinfos, other), f'{name} is not an arcade set')
+        arc2 = os.path.join(other, 'sf2j.zip')
+        with zipfile.ZipFile(arc2, 'w') as z:
+            for n in ('sf2j.30g', 'sf2j.37g', 'sf2-5m.4a', 'sf2-7m.6a'):
+                z.writestr(n, b'\x00c')
+        ok(core.is_arcade_zip('sf2j.zip', zipfile.ZipFile(arc2).infolist(), other), 'a real set outside a MAME folder is still found')
+        cps = os.path.join(rv, 'CPS2'); os.makedirs(cps)
+        with zipfile.ZipFile(os.path.join(cps, 'ssf2.zip'), 'w') as z:
+            z.writestr('ssfe.03', b'\x00c'); z.writestr('ssf.13m', b'\x00c')
+        g2 = core.gather([cps], tmp)
+        ok(len(g2) == 1 and g2[0].console == 'cps2', 'a set from a CPS2 folder goes to the CPS-2 folder')
+        sub = os.path.join(rv, 'MAME', 'A'); os.makedirs(sub)
+        with zipfile.ZipFile(os.path.join(sub, 'bins.zip'), 'w') as z:
+            z.writestr('a1.bin', b'\x00c'); z.writestr('a2.bin', b'\x00c')
+        ok(core.gather([sub], tmp)[0].console == 'arcade', 'a folder inside MAME counts as MAME')
+        with open(os.path.join(ar, 'FILELIST.CSV'), 'w', encoding='utf-8') as f:
+            f.write('"broken,row\nsf2.zip,Street Fighter II,x\n')
+        ok(all(x.console == 'arcade' for x in core.gather([ar], tmp) if x.name.endswith('.zip')), 'a broken FILELIST does not turn sets red')
+        zp2 = os.path.join(rv, 'cd.zip')
+        with zipfile.ZipFile(zp2, 'w') as z:
+            z.writestr('Game.cue', 'FILE "Game.bin" BINARY\n'); z.writestr('Game.bin', b'\x00g')
+        found, bad = core.unpack_zip(zp2, tmp)
+        ok(not found and len(bad) == 1 and 'unpack' in bad[0].problem, 'a .cue disc in a zip: one red line, no loose track')
         nofolder = core.classify(write(os.path.join(pc, 'x.pce')))
         ok(core.destination(card, nofolder)[0].endswith(os.path.join('roms', 'pce', 'x.pce')),
            'a console without a folder yet gets its standard folder')
@@ -269,7 +495,7 @@ def main():
         ok(by['Dangan.gb'].cover.endswith('Dangan.png'), 'picture beside the game is its cover')
         ok(by['Old Towers.md'].cover and by['Old Towers.md'].origin == 'pack.zip', 'cover inside the zip')
         ok(os.path.dirname(by['evil.gb'].source).startswith(work), 'zip paths cannot escape the work folder')
-        ok('arcade' in by['arcade.zip'].problem, 'zip without a console game')
+        ok(by['arcade.zip'].problem, 'one chip outside a MAME folder, not in a FILELIST: not taken as an arcade set')
 
         # duplicates
         games.append(core.classify(write(os.path.join(tmp, 'other', 'Tuff.gb'))))

@@ -105,6 +105,39 @@ try:
     ok(got['Beta.gb'].cover == '', 'the zip name picture is not given to every game in a many-game zip')
     ok(got['Contra.gb'].cover != '', '-image name works inside a zip')
     ok(got['Bad.gb'].cover == '' and got['Broken.gb'].cover == '', 'empty or broken pictures are not covers')
+    # screenshots (the factory packs' 320x240 title screens) are not covers; real box art is
+    sh = os.path.join(tmp, 'shots')
+    write(os.path.join(sh, 'Snap Only.gb'))
+    os.makedirs(os.path.join(sh, 'IMAGES'), exist_ok=True)
+    Image.new('RGB', (320, 240), (9, 9, 9)).save(os.path.join(sh, 'IMAGES', 'Snap Only.png'))
+    write(os.path.join(sh, 'Both.gb'))
+    Image.new('RGB', (320, 240)).save(os.path.join(sh, 'IMAGES', 'Both.png'))
+    os.makedirs(os.path.join(sh, 'boxart'))
+    box = os.path.join(sh, 'boxart', 'Both.png'); Image.new('RGB', (500, 700)).save(box)
+    write(os.path.join(sh, 'Famicom Box.nes'), b'NES\x1a' + b'\x00' * 40)
+    wide = os.path.join(sh, 'IMAGES', 'Famicom Box.png'); Image.new('RGB', (700, 500)).save(wide)
+    write(os.path.join(sh, 'Small Snap.gb'))
+    Image.new('RGB', (400, 300)).save(os.path.join(sh, 'IMAGES', 'Small Snap.png'))
+    gs = {g.name: g for g in core.gather([sh], work)}
+    ok(gs['Snap Only.gb'].cover == '' and gs['Snap Only.gb'].cover_from == '', 'a 320x240 screenshot is not used as a cover')
+    ok(gs['Both.gb'].cover == box, 'real box art in boxart wins over a screenshot in IMAGES')
+    ok(gs['Famicom Box.nes'].cover == wide, 'wide (Japanese) box art is still a cover')
+    ok(gs['Small Snap.gb'].cover == '', 'a small 4:3 picture counts as a screenshot')
+    ok(gs['Snap Only.gb'].came_with.endswith('Snap Only.png'), 'the screenshot is remembered as what it came with')
+    ok(gs['Both.gb'].came_with == box, 'came with = the real box art when there is one')
+    ok(gs['NoCover.gb' if 'NoCover.gb' in gs else 'Small Snap.gb'].came_with != '' , 'small screenshot remembered too')
+    with zipfile.ZipFile(os.path.join(sh, 'Zsnap.zip'), 'w') as z:
+        z.writestr('Zsnap.gb', b'\x00z')
+        b2 = io.BytesIO(); Image.new('RGB', (320, 240)).save(b2, 'PNG'); z.writestr('Zsnap.png', b2.getvalue())
+    zs = [g for g in core.gather([os.path.join(sh, 'Zsnap.zip')], work) if g.name == 'Zsnap.gb'][0]
+    ok(zs.cover == '' and zs.came_with.startswith(work), 'a screenshot inside a zip is remembered, not used')
+    import cover_search as cs
+    shape = lambda w, h: cs.good_cover_shape(Image.new('RGB', (w, h)))  # noqa: E731
+    ok(not shape(320, 240) and not shape(640, 480) and not shape(256, 224), 'online: screen-sized pictures are refused')
+    ok(not shape(512, 448) and not shape(768, 720) and not shape(960, 720), 'online: screen grabs scaled up 2x-3x are refused')
+    ok(shape(1000, 1400) and shape(800, 560), 'online: large box-art scans are kept')
+    ok(shape(500, 700) and shape(700, 500) and shape(600, 600), 'online: portrait, square and wide box art are kept')
+
     # speed: 2000 games in one folder with a covers folder
     big = os.path.join(tmp, 'big')
     for i in range(2000):
@@ -259,8 +292,57 @@ try:
     g = app.games[-1]
     ok(app.tree.item(str(len(app.games) - 1), 'values')[1] == 'came with the game', 'list says the cover came with the game')
     app.tree.selection_set(str(len(app.games) - 1)); app.update()
-    app.console_box.set(app.console_box['values'][0]); app.change_console()
+    app.console_box.set('Game Boy Advance'); app.change_console()
     ok(g.cover == in_images, 'changing the console keeps the cover that came with the game')
+
+    # going back to the picture it came with (button and key C)
+    g.cover, g.cover_from = '', 'tile'
+    app.refresh(keep=app.at(g)); app.update()
+    ok(str(app.came_btn.cget('state')) == 'normal', 'Picture it came with is on after a change')
+    key('c')
+    ok(g.cover == in_images and g.cover_from == 'pack', 'C goes back to the picture it came with')
+    ok(str(app.came_btn.cget('state')) == 'disabled', 'the button is off when that picture is already the cover')
+    app.add_paths([os.path.join(sh, 'Snap Only.gb')])
+    snap = app.games[-1]
+    app.refresh(keep=len(app.games) - 1); app.update()
+    ok(snap.cover == '' and str(app.came_btn.cget('state')) == 'normal', 'a screenshot-only game can still choose its screenshot')
+    app.came_btn.invoke(); app.update()
+    ok(snap.cover.endswith('Snap Only.png') and snap.cover_from == 'pack', 'the button uses the screenshot when asked')
+    app.add_paths([os.path.join(pc, 'NoCover.gb')])
+    app.refresh(keep=len(app.games) - 1); app.update()
+    ok(str(app.came_btn.cget('state')) == 'disabled', 'no picture came with it: the button is off')
+    key('c')
+    ok(app.games[-1].cover == '', 'C does nothing when no picture came with it')
+    ga.CoverPicker.load = lambda self: None
+    app.refresh(keep=app.at(snap)); snap.cover, snap.cover_from = '', 'tile'; app.online.set(True)
+    app.refresh(keep=app.at(snap)); app.update()
+    key('p')
+    btns = [w.cget('text') for w in app.picker.winfo_children()[-1].winfo_children()] if app.picker else []
+    ok('Picture it came with' in btns, 'the Change cover window offers Picture it came with')
+    app.picker.came_with(); app.update(); app.online.set(False)
+    ok(snap.cover.endswith('Snap Only.png'), 'choosing it in the Change cover window works')
+
+    # no cover found online: the picture it came with is used instead of the name tile
+    for state in ('none', 'failed'):
+        snap.cover, snap.cover_from, snap.search_seq = '', 'searching', 7
+        app.results.put((snap, 7, None, '', None, state)); app._poll(); app.update()
+        ok(snap.cover.endswith('Snap Only.png') and snap.cover_from == ('nonenet' if state == 'failed' else 'nonefound'),
+           f'search gave nothing ({state}): uses the picture it came with')
+    # ... and it is still searched again: internet back (after a failure) or another console
+    app.online_on.set(); app.online.set(True)
+    real_put = app.jobs.put; queued = []
+    app.jobs.put = lambda job: queued.append(job)
+    app.online_changed()
+    ok(snap in [j[0] for j in queued] and snap.cover == '', 'internet back: a failed game is searched again')
+    snap.cover, snap.cover_from = snap.came_with, 'nonefound'; queued.clear()
+    app.refresh(keep=app.at(snap)); app.update()
+    app.console_box.set('Game Boy Advance'); app.change_console()
+    ok(snap in [j[0] for j in queued], 'another console: searched again')
+    app.jobs.put = real_put; app.online.set(False); app.online_changed()
+    nc = app.games[app.at(next(x for x in app.games if x.name.startswith('NoCover')))]
+    nc.cover, nc.cover_from, nc.search_seq = '', 'searching', 3
+    app.results.put((nc, 3, None, '', None, 'none')); app._poll(); app.update()
+    ok(nc.cover == '' and nc.cover_from == 'none', 'nothing came with it either: name tile')
 
     # ---- Media tab: Up/Down and R ----
     app.book.select(1); app.update()

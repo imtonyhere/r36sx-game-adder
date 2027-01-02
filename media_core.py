@@ -15,6 +15,7 @@ import string
 import subprocess
 import tempfile
 import threading
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -40,6 +41,13 @@ SUB_EXT = ('.srt', '.ass')
 TEXT_SUBS = {'ass', 'ssa', 'subrip', 'srt', 'mov_text', 'webvtt', 'text'}
 PICTURE_SUBS = {'hdmv_pgs_subtitle', 'dvd_subtitle', 'dvb_subtitle'}
 MAX_PIXELS = 40_000_000  # one rendered PDF page; more would fill the PC's memory
+# book pictures, for the console's sideways reader (480 wide x 640 tall; see SIDEWAYS-READER-FORMAT.md)
+BOOK_WIDTH = 480
+PIECE_MAX = 1600  # tallest page or piece, in pixels
+MAX_BYTES = 400 * 1024  # a page or piece is made smaller until it fits
+MAX_PAGES = 999  # pictures in one chapter folder
+BAND_AT = 8000  # a page taller than this at 480 wide is rendered a band at a time
+BAND_TALL = 4000
 
 LANGUAGES = {'jpn': 'Japanese', 'eng': 'English', 'kor': 'Korean', 'chi': 'Chinese', 'zho': 'Chinese',
              'tam': 'Tamil', 'hin': 'Hindi', 'spa': 'Spanish', 'fre': 'French', 'fra': 'French',
@@ -72,7 +80,7 @@ class Item:
     # video
     series: str = ''     # '' = a single video, else the series title
     season: int = 1
-    episode: int = 0     # also the episode number of a manhwa
+    episode: int = 0     # also the chapter number of a book (whole part)
     ep_title: str = ''
     folder: str = 'Movies'   # single videos: Videos\<folder>\
     subs: int = -1       # index among the file's subtitle streams (0-based), -2 = external file, -1 = none
@@ -88,6 +96,7 @@ class Item:
     book_kind: str = 'book'   # 'book' | 'manga' | 'manhwa'
     direction: str = 'ltr'    # manga defaults to 'rtl'
     pages: int = 0
+    chapter: str = ''    # the chapter as written in the name: '12', '12.5', '0.1'
     # music
     tags: dict = field(default_factory=dict)
     convert: bool = False     # True = to MP3 192k
@@ -536,6 +545,58 @@ def safe_name(s):
     return s or 'Untitled'
 
 
+def book_name(s):
+    """A book's folder name: letters (any script, with their vowel signs), digits, spaces, - . and '.
+    No leading dot (hidden on the console) and no Windows device name (kept readable: "Con Book")."""
+    kept = (c if c.isalnum() or c in " -.'\u200c\u200d" or unicodedata.category(c).startswith('M') else ' '
+            for c in str(s))
+    name = re.sub(r'\s+', ' ', ''.join(kept)).strip().lstrip('.').strip()
+    if _RESERVED.match(name):
+        name += ' Book'
+    return safe_name(name)
+
+
+def norm_chapter(text):
+    """'12' -> '12', '12.50' -> '12.5', '12.0' -> '12', '007' -> '7': one spelling per chapter."""
+    whole, _, part = str(text).strip().partition('.')
+    part = part.rstrip('0')
+    return f'{int(whole)}.{part}' if part else str(int(whole))
+
+
+# "Skyline Runner - Chapter 12.5", as Page Printer names its files
+_PAGE_PRINTER = re.compile(r'^(.+?)\s+-\s+Chapter\s+(\d+(?:\.\d+)?)$', re.I)
+_VOLUME_NAMED = re.compile(r'(?<![A-Za-z0-9])(?:volume|vol)(?![a-z])[ ._]*(\d{1,3})(?!\d)', re.I)
+_CHAPTER_NAMED = re.compile(r'(?<![A-Za-z0-9])(?:chapter|chap|ch)(?![a-z])[ ._]*(\d{1,4}(?:\.\d+)?)(?!\d)', re.I)
+# the volume or chapter part of a title, and what follows it
+_PART_OF_TITLE = re.compile(r'[\s,_-]*(?<![A-Za-z0-9])(?:volume|vol|chapter|chap|ch)(?![a-z])\.?\s*\d.*$', re.I)
+
+
+def series_name(item):
+    """The series (or book) title: a manga or manhwa title without its volume or chapter part."""
+    title = item.title or clean_title(os.path.splitext(os.path.basename(item.source))[0])
+    if item.book_kind == 'book':
+        return title
+    if item.info.get('bare_series') and title == item.info.get('bare_title'):
+        return item.info['bare_series']  # "Naruto 05" -> "Naruto" (a title the person typed is kept as typed)
+    return _PART_OF_TITLE.sub('', title).strip() or title
+
+
+def chapter_of(item):
+    """The chapter as text ('12', '12.5', '0.1'). item.chapter holds the number read from the name or typed
+    in the side panel; 0 is a number."""
+    if item.chapter:
+        return norm_chapter(item.chapter)
+    if item.episode or item.info.get('bare') is not None:
+        return str(int(item.episode))
+    return '1'
+
+
+def chapter_folder(chapter):
+    """'12' -> 'Chapter 0012', '0.1' -> 'Chapter 0000.1'."""
+    whole, dot, part = chapter.partition('.')
+    return f'Chapter {int(whole):04d}{dot}{part}'
+
+
 def fit_size(w, h, box_w=640, box_h=480, sar=1.0):
     """The picture size inside the box: same shape as shown, never bigger, even numbers."""
     shown = w * sar
@@ -635,28 +696,64 @@ def _title_case(name):
 def _classify_book(item):
     stem = os.path.splitext(item.name)[0]
     item.book_kind = guess_book_kind(item.source)
-    item.direction = 'rtl' if item.book_kind == 'manga' else 'ltr'
     item.title = clean_title(stem)
     pdf = open_pdf(item.source)
     try:
         item.pages = pdf.pages
         item.author = pdf.author
         meta = pdf.title
-        if item.book_kind == 'manhwa':  # how many 1200 px pieces the pages would make at width 400
-            tall = sum(h / w for w, h in (pdf.page_shape(i) for i in range(pdf.pages)))
-            item.info['strip_pieces'] = math.ceil(tall * 400 / 1200)
+        shapes = [pdf.page_shape(i) for i in range(pdf.pages)]
     finally:
         pdf.close()
+    # how many 1200 px pieces the pages would make at width 480
+    item.info['strip_pieces'] = math.ceil(sum(h / w for w, h in shapes) * BOOK_WIDTH / 1200)
+    # no folder says what it is, and the pages are long strips: a webtoon
+    if item.book_kind == 'book' and shapes and sum(h for _, h in shapes) > 3 * sum(w for w, _ in shapes):
+        item.book_kind = 'manhwa'
+    if item.book_kind == 'book' and _PAGE_PRINTER.match(stem.strip()):
+        item.book_kind = 'manhwa'  # a Page Printer chapter, even a short one, belongs with its series'
+    item.direction = 'rtl' if item.book_kind == 'manga' else 'ltr'
+    # the numbers are read whatever the kind, so the person can change the kind afterwards
+    volume, chapter = _VOLUME_NAMED.search(stem), _CHAPTER_NAMED.search(stem)
+    printed = _PAGE_PRINTER.match(stem.strip())
+    if printed:
+        item.chapter = norm_chapter(printed[2])
+        item.info['page_printer'] = True
+    elif chapter:
+        item.chapter = norm_chapter(chapter[1])
+    if volume and not printed:
+        item.info['volume'] = int(volume[1])
+    elif not (printed or chapter):  # "Naruto 05": a bare number at the end: a manga's volume, a webtoon's chapter
+        bare = re.match(r'^(.*?\S)[ ._-]+(\d{1,3})$', _tidy(stem.replace('_', ' ')))
+        if bare and not _GENERIC.match(bare[1]):
+            item.info['bare'] = int(bare[2])
+            item.info['bare_series'] = bare[1]
+            item.info['bare_title'] = item.title
+            item.episode = int(bare[2])
+    if item.chapter:
+        item.episode = int(item.chapter.split('.')[0])
+
     if item.book_kind == 'book':
         # a scan's own title is often the whole set's, so it is only trusted for plain books
         if meta and not re.search(r'^untitled|^microsoft word|\.(pdf|docx?|indd)$', meta, re.I):
             item.title = meta
-    elif item.book_kind == 'manhwa':
+    elif printed:
+        item.title = _tidy(printed[1].replace('_', ' ')) or item.title
+    elif item.book_kind == 'manga':
+        marker = volume or chapter
+        if marker and not _tidy(stem[:marker.start()].replace('_', ' ')):  # "Vol 2.pdf" in manga\Naruto
+            item.title = _folder_series(item.source) or item.title
+    elif chapter:  # "Tower Chapter 12.25": the named chapter, as read above (the guesses below lose the part)
+        item.title = _tidy(_PART_OF_TITLE.sub('', stem.replace('_', ' '))) or _folder_series(item.source) or item.title
+        if '.' in item.chapter:
+            item.ep_title = item.chapter  # a part chapter, as the older code kept it
+    else:
         _, episode, rest = parse_episode(item.name)
         name = guess_series(item.source)
         half = _half_chapter(item.name)
         if half:
             item.ep_title = rest
+            item.chapter = norm_chapter(f'{episode}.{half[0][2]}')
             before = _tidy(half[1][:half[0].start()].replace('.', ' '))
             name = before if not _GENERIC.match(before) else _folder_series(item.source)
         elif episode is None:  # "Tower 12"
@@ -666,7 +763,11 @@ def _classify_book(item):
                 episode = int(m[1])
                 before = _tidy(plain[:m.start()])
                 name = before if not _GENERIC.match(before) else _folder_series(item.source)
-        item.episode = 1 if episode is None else episode
+        if episode is not None:
+            item.chapter = item.chapter if half else str(episode)
+            item.episode = episode  # 0 is a real chapter number
+        elif not item.chapter:
+            item.episode = 1
         name = name or rest or item.title
         item.title = _title_case(name) if name.islower() else name
     if not item.pages:
@@ -772,12 +873,13 @@ def destination(item):
             folders, file = ['Videos', item.folder], safe_name(stem) + '.mp4'
     elif item.kind == 'book':
         shelf = {'manga': 'Manga', 'manhwa': 'Manhwa'}.get(item.book_kind, 'Books')
-        folders = ['Books', shelf, item.title or clean_title(stem)]
-        if item.book_kind == 'manhwa':
-            number = int(item.episode or 1)
-            half = re.fullmatch(r'(\d+)\.(\d)', item.ep_title)
-            tail = f'.{half[2]}' if half and int(half[1]) == number else ''
-            folders.append(f'Episode {number:02d}{tail}')
+        folders = ['Books', shelf, book_name(series_name(item))]
+        volume = item.info.get('volume', item.info.get('bare'))
+        if item.book_kind == 'manhwa' or (item.book_kind == 'manga' and item.chapter):
+            # a chapter is the finer number: "Naruto Vol 5 Chapter 40" goes to Chapter 0040
+            folders.append(chapter_folder(chapter_of(item)))
+        elif item.book_kind == 'manga':
+            folders.append(f'Volume {volume:02d}' if volume is not None else 'Volume 01')
     elif item.kind == 'text':
         folders, file = ['Books'], safe_name(item.title or clean_title(stem)) + ext.lower()
     elif item.kind == 'music':
@@ -812,7 +914,7 @@ def estimate_bytes(item):
         except OSError:
             return 0
     if item.kind == 'book':
-        per_page = {'manga': 90, 'manhwa': 150}.get(item.book_kind, 170)  # measured 1 Jan: book ~162 KB, manga ~87 KB a page
+        per_page = {'manga': 110, 'manhwa': 200}.get(item.book_kind, 120)  # roughly, at 480 wide
         return max(item.pages, item.info.get('strip_pieces', 0)) * per_page * 1024
     return 150 * 1024 if item.kind == 'background' else 0
 
@@ -834,9 +936,48 @@ def intro_from_chapters(chapters):
     return None
 
 
-def book_json(title, author, kind, direction, pages, page_size, source):
-    return {'title': title, 'author': author, 'kind': kind, 'direction': direction, 'pages': pages,
-            'page_size': list(page_size), 'source': os.path.basename(source)}
+def book_json(title, author, kind, direction, chapters, source):
+    return {'title': title, 'author': author, 'kind': kind, 'direction': direction, 'width': BOOK_WIDTH,
+            'chapters': chapters, 'source': os.path.basename(source)}
+
+
+def book_info(item, chapters):
+    """The book.json of the item's series (or book)."""
+    source = 'Page Printer' if item.info.get('page_printer') else item.source
+    return book_json(series_name(item), item.author, item.book_kind, item.direction, chapters, source)
+
+
+def count_chapters(series_dir):
+    """The whole chapter or volume folders in a series folder (a whole one has its first page)."""
+    return sum(1 for e in os.scandir(series_dir)
+               if e.is_dir() and re.match(r'(?:Chapter \d{4,}(?:\.\d+)?|Volume \d{2,})$', e.name)
+               and any(os.path.isfile(os.path.join(e.path, n)) for n in ('0001.jpg', '0001.png')))
+
+
+def _our_book_json(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+        return data.get('width') == BOOK_WIDTH and data.get('kind') in ('book', 'manga', 'manhwa')
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def put_book_json(src, dst):
+    """Copy book.json into its folder. Only one made by us is replaced; False means a foreign one was kept."""
+    if not os.path.exists(dst):
+        adder_core.copy_checked(src, dst)
+        return True
+    if not _our_book_json(dst):
+        return False
+    new = f'{dst}.{os.getpid()}.new'
+    _remove(new)
+    adder_core.copy_checked(src, new)
+    try:
+        os.replace(new, dst)
+    finally:
+        _remove(new)
+    return True
 
 
 # ---- video ------------------------------------------------------------------
@@ -1199,6 +1340,21 @@ class _Pdfium:
             finally:
                 page.close()
 
+    def render_band(self, i, width, top_frac, bottom_frac):
+        """The part of page i between two fractions of its height (0 = top), `width` pixels wide."""
+        with _PDF_LOCK:
+            page = self.doc[i]
+            try:
+                w, h = page.get_size()
+                scale = (width - 0.001) / w  # never rounds up to one pixel more
+                tall = math.ceil(h * scale)
+                top, bottom = round(tall * top_frac), round(tall * bottom_frac)
+                # pdfium rounds the crop up to whole pixels, hence the half pixel
+                crop = (0, max(0, tall - bottom - 0.5) / scale, 0, max(0, top - 0.5) / scale)
+                return page.render(scale=scale, crop=crop).to_pil().convert('RGB')
+            finally:
+                page.close()
+
     def _pictures(self, page):
         found = list(page.get_objects(filter=[self.image_type], max_depth=4))
         if all(o.level == 0 for o in found):  # top of the page first
@@ -1256,6 +1412,18 @@ class _Fitz:
             page = self.doc[i]
             scale = _scale_for(page.rect.width, page.rect.height, width, height)
             pix = page.get_pixmap(matrix=self.lib.Matrix(scale, scale), alpha=False)
+            return Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
+
+    def render_band(self, i, width, top_frac, bottom_frac):
+        """The part of page i between two fractions of its height (0 = top), `width` pixels wide."""
+        with _PDF_LOCK:
+            page = self.doc[i]
+            rect = page.rect
+            scale = width / rect.width
+            tall = round(rect.height * scale)
+            clip = self.lib.Rect(rect.x0, rect.y0 + round(tall * top_frac) / scale,
+                                 rect.x1, rect.y0 + round(tall * bottom_frac) / scale)
+            pix = page.get_pixmap(matrix=self.lib.Matrix(scale, scale), clip=clip, alpha=False)
             return Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
 
     def close(self):
@@ -1332,6 +1500,11 @@ def _is_art(w, h, width):
     return abs(w - width) <= 0.15 * width and w * h <= MAX_PIXELS
 
 
+def _too_big(w, h):
+    """A stored picture too big to open by itself: its page is rendered instead."""
+    return w >= 300 and w * h > MAX_PIXELS
+
+
 def _art_width(pdf, total):
     """The pixel width of a webtoon's own pictures when the PDF is a wrapper around them (a printed
     web page), else 0: then the pages are rendered as they look."""
@@ -1353,12 +1526,36 @@ def _art_span(pdf, total, width):
     width 0: every page counts."""
     if not width:
         return 0, total - 1
-    art = [i for i in range(total) if any(_is_art(w, h, width) for w, h, _ in pdf.picture_sizes(i))]
+    art = [i for i in range(total)
+           if any(_is_art(w, h, width) or _too_big(w, h) for w, h, _ in pdf.picture_sizes(i))]
     return art[0], art[-1]
 
 
+def _to_width(image, width=BOOK_WIDTH):
+    if image.width == width:
+        return image
+    return image.resize((width, max(1, round(image.height * width / image.width))), Image.LANCZOS)
+
+
+def _very_tall(w, h):
+    """Too tall to render in one go at 480 wide."""
+    tall = h * BOOK_WIDTH / w
+    return tall > BAND_AT or BOOK_WIDTH * tall > MAX_PIXELS
+
+
+def _page_blocks(pdf, i):
+    """Page i as 480 wide pictures, top to bottom: the whole page, or one band at a time when very tall."""
+    w, h = pdf.page_shape(i)
+    if not _very_tall(w, h):
+        yield _to_width(pdf.render(i, width=BOOK_WIDTH))
+        return
+    n = math.ceil(h * BOOK_WIDTH / w / min(BAND_TALL, max(1, MAX_PIXELS // BOOK_WIDTH)))
+    for k in range(n):
+        yield _to_width(pdf.render_band(i, BOOK_WIDTH, k / n, (k + 1) / n))
+
+
 def _webtoon_blocks(pdf, total, width, span, stop):
-    """(page number, pieces of strip 400 wide), in reading order. width 0: render every page."""
+    """(page number, pieces of strip 480 wide), in reading order. width 0: render every page."""
     seen = set()  # a printed web page repeats a picture that runs over onto the next page
     for i in range(total):
         if stop.is_set():
@@ -1366,53 +1563,101 @@ def _webtoon_blocks(pdf, total, width, span, stop):
         if not span[0] <= i <= span[1]:
             yield i, []
             continue
-        pictures = pdf.pictures(i, width) if width else []
+        pictures = []
+        if width and not any(_too_big(w, h) for w, h, _ in pdf.picture_sizes(i)):
+            pictures = pdf.pictures(i, width)
         if not pictures:  # nothing to take from this page: show it as it looks, so nothing is lost
-            yield i, [pdf.render(i, width=400)]
+            yield i, _page_blocks(pdf, i)
             continue
         blocks = []
         for image in pictures:
             key = image.size, hashlib.sha1(image.tobytes()).digest()
             if key not in seen:
                 seen.add(key)
-                size = 400, max(1, round(image.height * 400 / image.width))
-                blocks.append(image.resize(size, Image.LANCZOS))
+                blocks.append(_to_width(image))
         yield i, blocks
 
 
+def _cut_tall(image):
+    """The picture as pages no taller than PIECE_MAX, cut at gaps where there are any."""
+    while image.height > PIECE_MAX:
+        y = _gap_cut(image)
+        yield image.crop((0, 0, image.width, y))
+        image = image.crop((0, y, image.width, image.height))
+    yield image
+
+
+def _save_picture(image, stem, jpg):
+    """Save as stem.png (grey) or stem.jpg, making a JPG smaller until it is about MAX_BYTES or less."""
+    if not jpg:
+        image = image.convert('L')
+        image.save(stem + '.png', format='PNG', optimize=True)
+        if os.path.getsize(stem + '.png') <= MAX_BYTES:
+            return
+        os.remove(stem + '.png')
+    for quality in (85, 80, 75, 70, 65, 60):
+        image.save(stem + '.jpg', format='JPEG', quality=quality)
+        if os.path.getsize(stem + '.jpg') <= MAX_BYTES:
+            return
+
+
 def render_book(item, out_dir, progress=lambda frac: None, stop=threading.Event(), max_pages=None):
-    """Write the page pictures, cover.jpg and book.json. Returns (pages written, page size).
+    """Write the page pictures (0001.jpg/.png...) and a cover.jpg from the first one. Returns the number of
+    pages; book.json is written when they are copied to the card (put_book_json).
     max_pages: only read the first so many PDF pages. For a manhwa, item.info['webtoon_mode'] says
     whether the PDF's own pictures were joined ('pictures') or its pages rendered ('pages'), and
     item.info['webtoon_dropped'] how many pages before and after the artwork were left out."""
     os.makedirs(out_dir, exist_ok=True)
     written = []
-
-    def save(image, name, **kw):
-        path = os.path.join(out_dir, name)
-        written.append(path)
-        image.save(path, **kw)
+    pages = 0
+    strip = None
+    kind = item.book_kind
 
     def save_page(image, jpg):
-        n = sum(1 for p in written if os.path.basename(p) != 'cover.jpg') + 1
-        if jpg:
-            save(image, f'{n:04d}.jpg', format='JPEG', quality=85)
-        else:
-            save(image.convert('L'), f'{n:04d}.png', format='PNG', optimize=True)
-
-    def cover(image):
-        save(ImageOps.fit(image, (200, 280), Image.LANCZOS), 'cover.jpg', format='JPEG', quality=85)
+        nonlocal pages
+        for piece in _cut_tall(image):
+            # a plain book's folder also holds cover.jpg and book.json: 999 files in all
+            limit = MAX_PAGES - (2 if kind == 'book' else 0)
+            if pages >= limit:
+                what = 'book' if kind == 'book' else 'chapter'
+                raise ConvertError(f'this {what} would need more than {limit} pictures; split the PDF')
+            pages += 1
+            if pages == 1:
+                path = os.path.join(out_dir, 'cover.jpg')
+                written.append(path)
+                ImageOps.fit(piece, (200, 280), Image.LANCZOS).convert('RGB').save(path, format='JPEG', quality=85)
+            stem = os.path.join(out_dir, f'{pages:04d}')
+            written.extend((stem + '.png', stem + '.jpg'))
+            _save_picture(piece, stem, jpg)
 
     def check():
         if stop.is_set():
             raise Stopped()
 
-    kind = item.book_kind
+    def cut(y):
+        """Save the top y pixels of the strip as a page."""
+        nonlocal strip
+        piece = strip.crop((0, 0, BOOK_WIDTH, y))
+        save_page(piece, jpg=kind == 'manhwa' or _has_colour(piece))
+        strip = strip.crop((0, y, BOOK_WIDTH, strip.height)) if y < strip.height else None
+
+    def add_to_strip(block):
+        nonlocal strip
+        strip = _stack(strip, block)
+        while strip.height >= 2200:  # what is left over stays at least 800 tall
+            check()
+            cut(_gap_cut(strip))
+
+    def end_strip():
+        while strip is not None and strip.height > PIECE_MAX:
+            hi = min(1400, strip.height - 800)
+            cut(_gap_cut(strip, lo=1000 if hi >= 1000 else 800, hi=max(hi, 801), want=min(1200, max(hi, 800))))
+        if strip is not None:
+            cut(strip.height)
+
     pdf = open_pdf(item.source)
     try:
         total = min(pdf.pages, max_pages) if max_pages else pdf.pages
-        strip = None
-        covered = False
         webtoon = None
         if kind == 'manhwa':
             width = _art_width(pdf, total)
@@ -1422,59 +1667,42 @@ def render_book(item, out_dir, progress=lambda frac: None, stop=threading.Event(
             webtoon = _webtoon_blocks(pdf, total, width, span, stop)
         for i in range(total):
             check()
-            if kind == 'manga':
-                page = pdf.render(i, height=960)
+            if kind == 'manhwa':
+                for block in next(webtoon)[1]:
+                    add_to_strip(block)
+                progress((i + 1) / total)
+                continue
+            w, h = pdf.page_shape(i)
+            if _very_tall(w, h):  # a page that is really a long strip: cut like one
+                for block in _page_blocks(pdf, i):
+                    check()
+                    add_to_strip(block)
+                end_strip()
+            elif kind == 'manga':
+                spread = w > h
+                page = pdf.render(i, width=1920 if spread else 960)  # each page is rendered 960 wide
                 halves = [page]
-                if page.width > page.height:
+                if spread:
                     mid = page.width // 2
                     halves = [page.crop((0, 0, mid, page.height)), page.crop((mid, 0, page.width, page.height))]
                     if item.direction == 'rtl':
                         halves.reverse()
-                for j, half in enumerate(halves):
-                    half = half.resize((max(1, round(half.width * 480 / half.height)), 480), Image.LANCZOS)
-                    if i == 0 and j == 0:
-                        cover(half)
-                    save_page(half, jpg=False)
-            elif kind == 'manhwa':
-                for block in next(webtoon)[1]:
-                    if not covered:
-                        cover(block)
-                        covered = True
-                    strip = _stack(strip, block)
-                    while strip.height >= 2200:  # what is left over stays at least 800 tall
-                        check()
-                        y = _gap_cut(strip)
-                        save_page(strip.crop((0, 0, 400, y)), jpg=True)
-                        strip = strip.crop((0, y, 400, strip.height))
+                for half in halves:
+                    half = _to_width(half)
+                    save_page(half, jpg=_has_colour(half))
             else:
                 page = pdf.render(i, width=1280)
-                if i == 0:
-                    cover(page)
-                page = _trim(page)
-                page = page.resize((640, max(1, round(page.height * 640 / page.width))), Image.LANCZOS)
+                page = _to_width(_trim(page, min_width=page.width // 2))
                 save_page(page, jpg=_has_colour(page))
             progress((i + 1) / total)
-        while strip is not None and strip.height > 1600:
-            hi = min(1400, strip.height - 800)
-            y = _gap_cut(strip, lo=1000 if hi >= 1000 else 800, hi=max(hi, 801), want=min(1200, max(hi, 800)))
-            save_page(strip.crop((0, 0, 400, y)), jpg=True)
-            strip = strip.crop((0, y, 400, strip.height))
-        if strip is not None:
-            save_page(strip, jpg=True)
-        pages = sum(1 for p in written if os.path.basename(p) != 'cover.jpg')
-        size = {'manga': [0, 480], 'manhwa': [400, 0]}.get(kind, [640, 0])
-        data = book_json(item.title, item.author, kind, item.direction, pages, size, item.source)
-        path = os.path.join(out_dir, 'book.json')
-        written.append(path)
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=1)
+        end_strip()
     except BaseException:
         for path in written:
             _remove(path)
         raise
     finally:
         pdf.close()
-    return pages, size
+    return pages
 
 
 # ---- the media card ---------------------------------------------------------
@@ -1486,7 +1714,8 @@ def readme_text():
             '\n'
             'Music\\   Language\\Genre\\Album (for example Music\\Tamil\\Melody\\<album>)\n'
             'Videos\\  films in folders; series in Series\\Season N\\\n'
-            'Books\\   Books, Manga and Manhwa as page pictures; .epub and .txt files as they are\n'
+            'Books\\   page pictures 480 wide: Manhwa and Manga by series (Chapter / Volume folders) and Books;\n'
+            '         .epub and .txt files as they are\n'
             '\n'
             'Wallpapers go on the games card (frogui\\wallpapers), not on this one.\n')
 

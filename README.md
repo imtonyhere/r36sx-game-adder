@@ -17,22 +17,37 @@ It is made for cards that run [FrogUI](https://github.com/tzubertowski/FrogUI) w
 ## What it does
 
 - **Knows the console** from the file type (`.gb`, `.gbc`, `.gba`, `.nes`, `.sfc`, `.md`, `.sms`, `.gg`, `.pce`, `.p8`/`.p8.png`,
-  `.tic` and more, 22 consoles in all). It copies each game to that console's folder.
-- **Asks when it can't tell:** `.bin` can be Mega Drive or Atari 2600, so you pick the console.
+  `.tic` and more). It copies each game to that console's folder.
+- **PlayStation discs** (`.pbp`, `.chd`, `.iso`, `.img`, `.cue`, `.m3u`) go to `roms/ps1r`. A `.cue` brings its `.bin`
+  tracks with it; a `.m3u` lists the discs of a game on several discs. Big discs are copied without freezing the window.
+- **Arcade sets** (MAME-style `.zip` files of chip dumps, like `1942.zip`) are copied whole to `roms/arcade`, or to
+  `cps1`/`cps2`/`cps3`/`neogeo`/`m2k` when they come from a folder of that name. In a folder called MAME (or arcade,
+  FBA, CPS, Neo Geo) every set is found; elsewhere only clear sets, so a console game with extra files is never taken
+  for one. A pack's `FILELIST.CSV` gives the full name for the cover search.
+- **Asks when it can't tell:** a small `.bin` can be Mega Drive or Atari 2600, so you pick the console.
 - **Covers that come with the game** are used by themselves, shrunk to fit 250 px: a picture with the game's name (or the
   `.zip`'s name, for a `.zip` with one game) next to it, inside the same `.zip`, or in a covers folder beside it
   (`IMAGES`, `covers`, `boxart`, `media\images`...). EmulationStation names such as `Contra-image.png` work too.
+  A picture the size of the console's screen is a screenshot (many packs have title screens, not box art), so it is
+  only used when nothing better is found. **Came with** (key C) goes back to the picture the game came with.
   Otherwise you can pick any picture, or let it make a VANTA-style name tile.
+- **Keys:** Up/Down move through the list, R removes, P changes the cover, N uses the name tile, C the picture it came with.
 - **Finds covers online** (optional, on by default; untick **Find covers online** to stay offline):
-  - Automatic: first a box-art scan from [libretro-thumbnails](https://github.com/libretro-thumbnails),
-    found by the game's name; else the first box-shaped picture from a Bing image search with SafeSearch on strict.
+  - Automatic: first a box-art scan from [libretro-thumbnails](https://github.com/libretro-thumbnails) (its list of
+    names is read once per console, so only the right picture is asked for); else the best of the first 10 pictures
+    from a Bing image search with SafeSearch on strict. Each is judged: the game's name and "box art / cover" near it
+    count for it; "gameplay", "screenshot", "cartridge", shop listings and another console's name count against it;
+    box shape, colour, trusted sites and several results showing the same picture help. If none is good enough, the
+    game keeps the picture it came with, or the name tile.
+  - Four games are searched at a time: about 3 minutes for 500 games.
   - **Change cover...** shows 10 pictures from the search; click one to use it. **Reroll** shows the next 10.
   - Only the game's file name and console are sent. No account or key is needed.
   - A game that shares its name with another game can get that game's picture, so check each cover.
 - **Converts TIC-80 games written in Fennel to Lua**, because the R36SX's TIC-80 runs Lua only. The art, sound and music
   stay byte for byte the same. This needs `fennel.exe` (see below).
 - **Checks before it copies:** already on the card, picked twice, not enough space, text documents saved with a game's
-  file type, Windows programs, patches, disc images and 7-Zip/RAR archives each get a red line with the reason.
+  file type, Windows programs, patches, a `.cue` with a missing track, files packed for the factory system only (`.fba`)
+  and 7-Zip/RAR archives each get a red line with the reason.
 - **Copies safely:** each file is written under a temporary name and read back to compare. Only then does it get its real
   name. A cover already on the card is never replaced.
 
@@ -50,11 +65,12 @@ For your own files only: it never downloads media. It writes the layout in [docs
   - Small or low-quality sources get a lower bitrate, so they never grow.
   - Subtitles (text or picture tracks, or an `.srt`/`.ass` beside the video) are burned into the picture.
   - Series episodes are named `S01E05 - Title.mp4` from their file names, with `series.json`, an optional Skip-intro time and a series picture.
-- **PDF books** become page pictures:
-  - **book:** 640 wide with the margins trimmed
-  - **manga:** 480 tall, right to left, double pages split
-  - **manhwa / webtoon:** one strip 400 wide, cut between panels. For web pages printed to PDF, the stored artwork is joined and the printed headers are left out.
-  - The kind is guessed from the folder name. EPUB and TXT are copied as they are.
+- **PDF books** become page pictures 480 wide, for the console's sideways reader:
+  - **book:** margins trimmed
+  - **manga:** right to left, double pages split, `Books\Manga\<Series>\Volume NN` (or `Chapter NNNN`)
+  - **manhwa / webtoon:** the strip cut between panels into pieces about 1200 px tall, `Books\Manhwa\<Series>\Chapter NNNN`
+    (`0012.5` works). For web pages printed to PDF, the stored artwork is joined and the printed headers are left out.
+  - One `cover.jpg` and `book.json` per series. The kind is guessed from the folder name. EPUB and TXT are copied as they are.
 - **Music:** MP3/FLAC/OGG/OPUS/WAV/M4A are copied as they are; other formats become MP3 192k with the tags kept. Each album gets a `cover.jpg`.
   - Songs are sorted into `Music\<Language>\<Genre>\<Album>\`. The language comes from the song's tag, else its letters (Tamil, Hindi, Korean, Japanese...), else a folder name like "Tamil songs"; the genre from the tag or a folder name; unknown is "Other".
   - Both can be changed in the side panel, for several songs at once. The same language and genre are written into the song's own tags without re-encoding (M4A, AAC and WAV: genre only).
@@ -104,8 +120,8 @@ The Media tab has Up / Down and R too.
 python test_adder.py
 ```
 
-This runs 86 checks on a fake card in a temporary folder: file types, `.zip` handling (including names that try to leave
-the folder), duplicates, covers, safe copying, the Fennel header, and the online cover search with a pretend internet
+This runs 159 checks on a fake card in a temporary folder: file types, `.zip` handling (including names that try to leave
+the folder), duplicates, covers, safe copying, PlayStation discs, arcade sets, the Fennel header, and the online cover search and judging with a pretend internet
 (no real network is used). Seven more check a real Fennel translation, if you
 provide a cart and the Lua cart it should become:
 
@@ -122,14 +138,13 @@ python test_media.py
 python test_media_tab.py
 ```
 
-`test_media.py` runs 337 checks:
+`test_media.py` runs 452 checks:
 - episode and title parsing
 - sizes and card paths
 - `series.json` / `book.json`
 - real conversions of small generated videos (copy / repackage / convert, subtitles, Stop), songs and PDFs
-- the webtoon joining
+- the webtoon joining, and the 480-wide book folders and pieces
 - refusal of crafted files that try to open other files
-
 - music sorting by language and genre, and the tags written back without re-encoding
 
 `test_media_tab.py` drives the window on pretend cards in a temporary folder. It covers adding, duplicates, typing in the side panel, a copy that fails half-way, subtitle choice across episodes, and setting a song's language and genre.
@@ -156,7 +171,7 @@ python test_keys.py
 ## Please use legal games and media
 
 There are lots of free homebrew games for these consoles, for example on [itch.io](https://itch.io/games/tag-homebrew).
-The tool refuses patch files; please add only games you are allowed to use. The same goes for the Media tab: add only
+The tool refuses patch files; please add only games you are allowed to use. That includes PlayStation discs and arcade sets: use homebrew, or sets their makers have released for free (MAME's site lists some). The same goes for the Media tab: add only
 videos, books and music you own or are allowed to copy.
 
 ## Licence

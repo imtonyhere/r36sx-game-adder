@@ -4,6 +4,7 @@ import datetime
 import json
 import os
 import queue
+import re
 import shutil
 import tempfile
 import threading
@@ -266,7 +267,10 @@ class MediaTab(ttk.Frame):
                     pass
             if it.kind == 'book' and there:
                 try:
-                    if not os.path.exists(os.path.join(dest, 'book.json')) and os.listdir(dest):
+                    names = os.listdir(dest)
+                    # a book is whole when it has book.json; a chapter or volume when it has its first page
+                    marks = ('book.json',) if it.book_kind == 'book' else ('0001.jpg', '0001.png')
+                    if names and not any(os.path.exists(os.path.join(dest, m)) for m in marks):
                         it.problem = 'half-copied on the card: delete that folder, then add again'
                         continue
                 except OSError:
@@ -528,8 +532,9 @@ class MediaTab(ttk.Frame):
         if it.book_kind == 'manga':
             self.choice('direction', 'Reading direction', ['right to left (Japanese)', 'left to right'],
                         'right to left (Japanese)' if it.direction == 'rtl' else 'left to right')
-        if it.book_kind == 'manhwa':
-            self.field('episode', 'Episode number', it.episode or 1, single=True)
+        if it.book_kind == 'manhwa' or (it.book_kind == 'manga' and it.chapter):
+            # text, so a part number can be typed: 12, 12.5, 0.1
+            self.field('chapter', 'Chapter number (12, 12.5, 0.1...)', mc.chapter_of(it), single=True)
 
     def background_preview(self, it):
         try:
@@ -550,6 +555,10 @@ class MediaTab(ttk.Frame):
                 value = int(raw)
                 if value < 0 or (key == 'season' and value < 1):
                     return
+            elif key == 'chapter':
+                if not re.fullmatch(r'\s*\d{1,4}(?:\.\d{1,3})?\s*', raw):
+                    return  # not a chapter number (yet): wait for the rest of the typing
+                value = mc.norm_chapter(raw)
             elif key == 'book_kind':
                 value = BOOK_KINDS[raw]
             elif key == 'direction':
@@ -599,6 +608,8 @@ class MediaTab(ttk.Frame):
                         it.subs = value if not lang and any(t[0] == value for t in tracks) else -1
                     continue
             setattr(it, attr, value)
+            if key == 'chapter':
+                it.episode = int(value.split('.')[0])
             if key == 'book_kind':
                 it.direction = 'rtl' if value == 'manga' else 'ltr'
         self.refresh(rows_only=True)
@@ -682,8 +693,9 @@ class MediaTab(ttk.Frame):
         if backs:
             where.append(f'{len(backs)} background(s) to the games card {self.games_card}')
         if not messagebox.askyesno('Add to card?', f'Add {len(ready)} item(s): ' + ' and '.join(where) + '?\n\n' +
-                                   '\n'.join(lines) + note + '\n\nOnly new files are written. Nothing on the '
-                                   'cards is replaced or deleted.'):
+                                   '\n'.join(lines) + note + '\n\nOnly new files are written; the one '
+                                   'exception is the book.json list of a series you add chapters to, which is '
+                                   'updated. Nothing else on the cards is replaced or deleted.'):
             return
         plan = {'media': self.card, 'games': self.games_card, 'series': {k: dict(v) for k, v in self.series.items()}}
         self.stop.clear()
@@ -771,7 +783,11 @@ class MediaTab(ttk.Frame):
             out = os.path.join(work, 'book')
             os.makedirs(out)
             mc.render_book(it, out, progress, self.stop)
-            names = sorted(n for n in os.listdir(out) if n != 'book.json') + ['book.json']  # book.json last
+            names = sorted(n for n in os.listdir(out) if n != 'cover.jpg')
+            names = names[1:] + names[:1]  # 0001 goes last: a chapter that has it is whole
+            if it.book_kind == 'book':  # one folder holds it all; book.json goes last
+                self._write_info(it, 1, os.path.join(out, 'book.json'))
+                names += ['cover.jpg', 'book.json']
             main = [(os.path.join(out, n), os.path.join(dest, n)) for n in names]
         elif it.kind == 'music':
             src = it.source
@@ -844,10 +860,8 @@ class MediaTab(ttk.Frame):
                 extra('the description', about)
             if it.series:
                 self._series_files(it, plan, work, main[0][0], put, extra)
-        elif it.kind == 'book' and it.book_kind == 'manhwa':
-            cover = os.path.join(os.path.dirname(dest), 'cover.jpg')  # the title's own cover, from its first episode
-            if not os.path.exists(cover):
-                extra('the title cover', lambda: put(os.path.join(work, 'book', 'cover.jpg'), cover))
+        elif it.kind == 'book' and it.book_kind != 'book':
+            self._book_series_files(os.path.dirname(dest), it, work, written, notes, put, extra)
         elif it.kind == 'music':
             lrc = os.path.splitext(it.source)[0] + '.lrc'
             if os.path.isfile(lrc) and not os.path.exists(stem + '.lrc'):
@@ -861,6 +875,27 @@ class MediaTab(ttk.Frame):
                 extra('the album cover', album)
         progress(1)
         return written, notes
+
+    @staticmethod
+    def _write_info(it, chapters, path):
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(mc.book_info(it, chapters), f, ensure_ascii=False, indent=1)
+
+    def _book_series_files(self, folder, it, work, written, notes, put, extra):
+        """The series folder's own cover (if it has none) and its book.json, after a chapter is on the card."""
+        cover = os.path.join(folder, 'cover.jpg')
+        if not os.path.exists(cover):
+            extra('the series cover', lambda: put(os.path.join(work, 'book', 'cover.jpg'), cover))
+
+        def info():
+            tmp = os.path.join(work, 'book.json')
+            self._write_info(it, mc.count_chapters(folder), tmp)
+            target = os.path.join(folder, 'book.json')
+            if mc.put_book_json(tmp, target):
+                written.append(target)
+            else:
+                notes.append('the series folder has a book.json made by something else: it was left as it is')
+        extra('book.json', info)
 
     def _series_files(self, it, plan, work, video, put, extra):
         folder = os.path.join(plan['media'], 'Videos', mc.safe_name(it.series))
